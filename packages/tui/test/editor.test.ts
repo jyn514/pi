@@ -526,12 +526,12 @@ describe("Editor component", () => {
 			assert.strictEqual(text, "Hällö Wörld! 😀 äöüÄÖÜß");
 		});
 
-		it("moves cursor to document start on Ctrl+A and inserts at the beginning", () => {
+		it("moves cursor to line start on Ctrl+A and inserts at the beginning", () => {
 			const editor = new Editor(createTestTUI(), defaultEditorTheme);
 
 			editor.handleInput("a");
 			editor.handleInput("b");
-			editor.handleInput("\x01"); // Ctrl+A (move to start)
+			editor.handleInput("\x01"); // Ctrl+A (move to line start)
 			editor.handleInput("x"); // Insert at start
 
 			const text = editor.getText();
