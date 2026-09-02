@@ -1968,6 +1968,27 @@ pi.registerPendingNamespace(lab, ready);
 
 While a pending namespace has none of its tools, the `codemode` section lists it as `connecting`. A script may call its tools before they are registered (`tools.lab__run(...)`, `tools.lab.run(...)`, `tools.Lab.Run(...)`): the call shows as running and waits until the namespace stops being pending, a minute at most, then runs the tool of that name, or the one tool of the namespace whose name differs only in case and punctuation. Otherwise it fails, saying whether the namespace failed (the rejection's message), is still connecting, or has no such tool. `api()`, `searchTools()`, `describeTool()`, and `describeNamespace()` wait the same way for the pending namespaces they name; a search across namespaces answers right away and lists those still connecting. The MCP extension declares each server with `codemode` or `deferred` tools pending while it connects without tools registered.
 
+### pi.getPauseState() / pi.requestPause() / pi.resume()
+
+<a id="pigetpausestate"></a>
+<a id="pirequestpause"></a>
+<a id="piresume"></a>
+
+`pi.getPauseState(): PauseState` returns `"unpaused"`, `"pausing"`, or `"paused"`.
+`pi.requestPause(): void` requests a cooperative pause and returns immediately. Pi finishes already-admitted work, including the current provider response, its complete tool batch, and automatic work that has passed the completed-turn boundary, then parks before admitting another turn. An idle session pauses immediately.
+`pi.resume(): void` releases a parked run or cancels a pending pause; it has no effect when already unpaused.
+
+```typescript
+pi.registerCommand("pause", {
+  handler: async () => { pi.requestPause(); },
+});
+pi.registerCommand("resume", {
+  handler: async () => { pi.resume(); },
+});
+```
+
+Pause state is process-local and is not restored with the session. While paused, prompt-like work is blocked, but manual session controls retain their existing behavior. A parked active run is not idle: do not wait for idle before calling `pi.resume()`.
+
 ### pi.setModel(model)
 
 Set the model for the current session. The change is recorded in session history and restored when that session is resumed, but it does not change the configured `defaultProvider` or `defaultModel` used by new sessions. Returns `false` if authentication is not configured for the model's provider. See [models.md](models.md) for configuring custom models.

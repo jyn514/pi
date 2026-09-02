@@ -13,6 +13,7 @@ import type { KeyId } from "@earendil-works/pi-tui";
 import type { createJiti } from "jiti";
 import { CONFIG_DIR_NAME, getAgentDir, isBunBinary, isBundledNode } from "../../config.ts";
 import { canonicalizePath, pathsEqual, resolvePath } from "../../utils/paths.ts";
+import type { PauseState } from "../agent-session.ts";
 import { createEventBus, type EventBus } from "../event-bus.ts";
 import type { ExecOptions } from "../exec.ts";
 import { execCommand } from "../exec.ts";
@@ -186,6 +187,9 @@ export function createExtensionRuntime(): ExtensionRuntime {
 		sendUserMessage: notInitialized,
 		appendEntry: notInitialized,
 		appendUsage: notInitialized,
+		getPauseState: notInitialized,
+		requestPause: notInitialized,
+		resume: notInitialized,
 		setSessionName: notInitialized,
 		getSessionName: notInitialized,
 		setLabel: notInitialized,
@@ -420,6 +424,21 @@ function createExtensionAPI(
 		appendUsage(record: UsageRecord): void {
 			assertActive();
 			runtime.appendUsage(record);
+		},
+
+		getPauseState(): PauseState {
+			assertActive();
+			return runtime.getPauseState();
+		},
+
+		requestPause(): void {
+			assertActive();
+			runtime.requestPause();
+		},
+
+		resume(): void {
+			assertActive();
+			runtime.resume();
 		},
 
 		setSessionName(name: string): void {
