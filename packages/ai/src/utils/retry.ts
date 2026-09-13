@@ -32,6 +32,9 @@ const NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = buildProviderErrorPattern([
 	// Zhipu/Z.ai (open.bigmodel.cn) error code 1308: the plan's usage limit is
 	// reached, sent as HTTP 429. It resets after hours, not seconds (#11537).
 	'"code"\\s*:\\s*"?1308(?![0-9])',
+	"usage_limit_reached",
+	"usage_not_included",
+	"hit your ChatGPT usage limit",
 ]);
 
 const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
@@ -95,10 +98,12 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	// Bare Node socket error codes, e.g. "read ECONNRESET", "write EPIPE", or
 	// "connect ETIMEDOUT 1.2.3.4:443" when a transport reports only the code (#12128).
 	// The codes must not be part of a longer identifier.
-	"(?<![a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE)(?![a-z0-9_])",
+	"(?<![a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE|ENETUNREACH|EHOSTUNREACH)(?![a-z0-9_])",
 	"connection reset by peer",
 	"ENOTFOUND",
 	"EAI_AGAIN",
+	"name does not resolve",
+	"bad[ _]record[ _]mac",
 	"upstream.?connect",
 	"reset before headers",
 	"socket hang up",
@@ -175,7 +180,7 @@ export interface RetryPolicy {
 	enabled: boolean;
 	/** Max retry attempts (0 = no retries). The initial call never counts as a retry. */
 	maxRetries: number;
-	/** Base delay in ms. Per-attempt delay is `baseDelayMs * 2^(attempt-1)` before jitter. */
+	/** Base delay in ms. Per-attempt delay is `baseDelayMs * 2^(attempt-1)`, capped by `maxAgentDelayMs`. */
 	baseDelayMs: number;
 	/** Optional cap for agent-level retry delays in ms. Defaults to 60 seconds. */
 	maxAgentDelayMs?: number;
@@ -295,6 +300,10 @@ export async function retryAssistantCall(
 			throw error;
 		}
 		await callbacks?.onRetryAttemptStart?.();
+		if (signal?.aborted) {
+			await callbacks?.onRetryFinished?.(false, attempt);
+			return { ...response, stopReason: "aborted", errorMessage: undefined };
+		}
 	}
 }
 
@@ -308,8 +317,20 @@ export async function retryAssistantCall(
  * before restarting the assistant turn.
  */
 export function isRetryableAssistantError(message: AssistantMessage): boolean {
-	if (message.stopReason !== "error" || !message.errorMessage) return false;
-	const errorMessage = message.errorMessage;
-	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
+	return message.stopReason === "error" && isRetryableErrorMessage(message.errorMessage ?? "");
+}
+
+/** Shared by the Codex transport and outer retries, which receive formatted errors. */
+export function isRetryableErrorMessage(errorMessage: string): boolean {
+	for (const [, status] of errorMessage.matchAll(/(?:^|: )Codex \((\d{3})\):/g)) {
+		if (Number(status) >= 400 && Number(status) < 500 && !["408", "409", "429"].includes(status)) return false;
+	}
+	if (
+		NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage) ||
+		/CERT_HAS_EXPIRED|CERT_NOT_YET_VALID|ERR_TLS_CERT_ALTNAME_INVALID|UNABLE_TO_VERIFY_LEAF_SIGNATURE|UNABLE_TO_GET_ISSUER_CERT|SELF_SIGNED_CERT|CERTIFICATE_VERIFY_FAILED|certificate[ _]verify[ _]failed|certificate has expired|self.signed certificate/i.test(
+			errorMessage,
+		)
+	)
+		return false;
 	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
 }
