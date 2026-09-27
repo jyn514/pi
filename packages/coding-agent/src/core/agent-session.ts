@@ -342,6 +342,8 @@ export interface PromptOptions {
 	source?: InputSource;
 	/** Internal hook used by RPC mode to observe how an accepted prompt was dispatched. Not called if the prompt is rejected. */
 	preflightResult?: (disposition: PromptDisposition) => void;
+	/** Internal hook used by RPC mode when preflight is cancelled before accepting the prompt. */
+	preflightCancelled?: () => void;
 }
 
 /** Options for model/thinking mutations. */
@@ -1151,6 +1153,16 @@ export class AgentSession {
 		if (this._pauseState === "paused") {
 			throw new Error("Session is paused; resume it before submitting work.");
 		}
+	}
+
+	/** Check and commit together; the unpaused path must not yield. */
+	private _admitWork(operationGeneration: number, commit: () => void): boolean | Promise<boolean> {
+		if (operationGeneration !== this._pauseCancellationGeneration) return false;
+		if (this._pauseState !== "unpaused") {
+			return this._waitForResume().then(() => this._admitWork(operationGeneration, commit));
+		}
+		commit();
+		return true;
 	}
 
 	private _emitQueueUpdate(): void {
@@ -2036,7 +2048,7 @@ export class AgentSession {
 	): Promise<void> {
 		// Do not yield when unpaused: admission and marking the run active must be atomic.
 		if (this._pauseState !== "unpaused") {
-			await this._waitForPauseBoundary();
+			await this._waitForPauseBoundary(undefined, operationGeneration);
 		}
 		if (operationGeneration !== this._pauseCancellationGeneration) return;
 		this._isAgentRunActive = true;
@@ -2317,32 +2329,46 @@ export class AgentSession {
 		// Reserve the context through async input hooks and auth checks so tree navigation cannot
 		// start meanwhile (#9154).
 		this._promptPreflightCount++;
-		let prepared: { text: string; images: ImageContent[] | undefined } | undefined;
+		let promptPromise: Promise<void> | undefined;
 		try {
-			prepared = await this._preparePrompt(text, options);
+			const prepared = await this._preparePrompt(text, options);
 			if (!prepared) return;
-			// A prompt sent while a run streams is queued into it, without requiring a model and auth.
 			if (this.isStreaming) {
-				await this._queuePrompt(prepared.text, prepared.images, options);
-				return;
+				let queued = false;
+				const admission = this._admitWork(operationGeneration, () => {
+					if (this.isStreaming) {
+						this._queuePrompt(prepared.text, prepared.images, options);
+						queued = true;
+					}
+				});
+				if (!(typeof admission === "boolean" ? admission : await admission)) {
+					options?.preflightCancelled?.();
+					return;
+				}
+				if (queued) return;
 			}
 			await this._validateModelAndAuth();
+			// Auth and admission may yield. Decide whether to queue or reserve a run
+			// together, after admission, so another prompt cannot start between them.
+			const admission = this._admitWork(operationGeneration, () => {
+				if (this.isStreaming) {
+					this._queuePrompt(prepared.text, prepared.images, options);
+				} else {
+					promptPromise = this._startRun(
+						{ messageType: "user", prompt: prepared.text, images: prepared.images },
+						() => preflightResult?.("started"),
+						operationGeneration,
+					);
+				}
+			});
+			if (!(typeof admission === "boolean" ? admission : await admission)) {
+				options?.preflightCancelled?.();
+				return;
+			}
 		} finally {
 			this._promptPreflightCount--;
 		}
-		// Check again: validating auth and returning from the awaits above yield, so a prompt sent in
-		// the same tick may have started a run meanwhile (#12186). Starting a second run would fail in
-		// agent.prompt() after before_agent_start ran and nextTurn messages were consumed. No await
-		// separates this check from _startRun marking the run active, so only one prompt can start.
-		if (this.isStreaming) {
-			await this._queuePrompt(prepared.text, prepared.images, options);
-			return;
-		}
-		await this._startRun(
-			{ messageType: "user", prompt: prepared.text, images: prepared.images },
-			() => preflightResult?.("started"),
-			operationGeneration,
-		);
+		await promptPromise;
 	}
 
 	/**
@@ -2356,7 +2382,6 @@ export class AgentSession {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const preflightResult = options?.preflightResult;
 
-		// Emit input event for extension interception (before skill/template expansion)
 		const processedInput = await this._runInputHandlers(
 			text,
 			options?.images,
@@ -2369,13 +2394,11 @@ export class AgentSession {
 		}
 		const { text: currentText, images: currentImages } = processedInput;
 
-		// Expand skill commands (/skill:name args) and prompt templates (/template args)
 		let expandedText = currentText;
 		if (expandPromptTemplates) {
 			expandedText = this._expandSkillCommand(expandedText);
 			expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 		}
-
 		return { text: expandedText, images: currentImages };
 	}
 
@@ -2402,20 +2425,20 @@ export class AgentSession {
 	}
 
 	/** Queue an expanded prompt into the active run by its streamingBehavior; throws without one. */
-	private async _queuePrompt(
+	private _queuePrompt(
 		text: string,
 		images: ImageContent[] | undefined,
 		options: PromptOptions | undefined,
-	): Promise<void> {
+	): void {
 		if (!options?.streamingBehavior) {
 			throw new Error(
 				"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
 			);
 		}
 		if (options.streamingBehavior === "followUp") {
-			await this._queueFollowUp(text, images);
+			this._queueFollowUp(text, images);
 		} else {
-			await this._queueSteer(text, images);
+			this._queueSteer(text, images);
 		}
 		options.preflightResult?.("queued");
 	}
@@ -2490,6 +2513,7 @@ export class AgentSession {
 		behavior: "steer" | "followUp",
 		source: InputSource,
 	): Promise<QueuedInputDisposition> {
+		const operationGeneration = this._pauseCancellationGeneration;
 		if (text.startsWith("/")) {
 			this._throwIfExtensionCommand(text);
 		}
@@ -2505,10 +2529,15 @@ export class AgentSession {
 		let expandedText = this._expandSkillCommand(processedInput.text);
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
-		if (behavior === "steer") {
-			await this._queueSteer(expandedText, processedInput.images);
-		} else {
-			await this._queueFollowUp(expandedText, processedInput.images);
+		const admission = this._admitWork(operationGeneration, () => {
+			if (behavior === "steer") {
+				this._queueSteer(expandedText, processedInput.images);
+			} else {
+				this._queueFollowUp(expandedText, processedInput.images);
+			}
+		});
+		if (!(typeof admission === "boolean" ? admission : await admission)) {
+			throw new Error("Input cancelled before acceptance.");
 		}
 		return "queued";
 	}
@@ -2551,7 +2580,7 @@ export class AgentSession {
 	/**
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
-	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
+	private _queueSteer(text: string, images?: ImageContent[]): void {
 		this._steeringMessages.push(text);
 		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
@@ -2566,7 +2595,7 @@ export class AgentSession {
 	/**
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
-	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
+	private _queueFollowUp(text: string, images?: ImageContent[]): void {
 		this._followUpMessages.push(text);
 		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
@@ -2775,13 +2804,17 @@ export class AgentSession {
 		this._releasePauseWaiter();
 	}
 
-	private async _waitForPauseBoundary(signal?: AbortSignal): Promise<void> {
+	private async _waitForPauseBoundary(signal?: AbortSignal, operationGeneration?: number): Promise<void> {
 		while (this._pauseState !== "unpaused") {
-			if (signal?.aborted) return;
+			if (
+				signal?.aborted ||
+				(operationGeneration !== undefined && operationGeneration !== this._pauseCancellationGeneration)
+			)
+				return;
 			if (this._pauseState === "pausing") {
 				this._setPauseState("paused");
 			}
-			const paused = this._waitWhilePaused();
+			const paused = this._waitForResume();
 			if (!signal) {
 				await paused;
 				continue;
@@ -2801,8 +2834,9 @@ export class AgentSession {
 		}
 	}
 
-	private _waitWhilePaused(): Promise<void> {
-		if (this._pauseState !== "paused") return Promise.resolve();
+	/** Wait for pause clearance without advancing an active turn's pause state. */
+	private _waitForResume(): Promise<void> {
+		if (this._pauseState === "unpaused") return Promise.resolve();
 		if (!this._pauseWaitPromise) {
 			this._pauseWaitPromise = new Promise((resolve) => {
 				this._resolvePauseWait = resolve;
@@ -3892,8 +3926,8 @@ export class AgentSession {
 					})();
 				},
 				getSystemPrompt: () => this.systemPrompt,
-				resolveSkillCommand: (text) => this.resolveSkillCommand(text),
 				getSystemPromptOptions: () => this._currentBaseSystemPromptOptions(),
+				resolveSkillCommand: (text) => this.resolveSkillCommand(text),
 				executeTool: (callerId, name, args, options) => this._executeNestedToolCall(callerId, name, args, options),
 				getCallableTools: () => this._getCallableTools(),
 			},
