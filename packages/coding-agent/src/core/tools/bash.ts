@@ -77,8 +77,8 @@ export interface BashOperations {
 	 * @param command The command to execute
 	 * @param cwd Working directory
 	 * @param options Execution options
-	 * @returns Promise resolving to the exit code. Report signal terminations as 128 + signal number;
-	 * a null exit code is treated as a failed command.
+	 * @returns An exit code, or null when the operation cannot determine one. Local operations convert known
+	 * signal terminations to 128 plus the signal number; the tool rejects any remaining null exit code.
 	 */
 	exec: (
 		command: string,
@@ -171,14 +171,13 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 				if (signal?.aborted) {
 					throw new Error("aborted");
 				}
-				// A signal-killed shell has no exit code. Use the standard shell convention so
-				// callers do not mistake the termination for a successful command.
+				// Leave unclassified termination as null for the tool boundary to reject.
 				const signalCode = child.signalCode;
-				const resolvedExitCode = exitCode ?? (signalCode ? 128 + (osConstants.signals[signalCode] ?? 0) : 1);
+				const resolvedExitCode = exitCode ?? (signalCode ? 128 + osConstants.signals[signalCode] : null);
 				if (timedOut) {
 					throw new ShellTimeoutError(
 						timeout,
-						exitedBeforeDeadlineAfterMs !== undefined
+						exitedBeforeDeadlineAfterMs !== undefined && resolvedExitCode !== null
 							? { exitCode: resolvedExitCode, afterSeconds: Math.round(exitedBeforeDeadlineAfterMs / 100) / 10 }
 							: undefined,
 					);
