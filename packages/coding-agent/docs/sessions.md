@@ -69,6 +69,17 @@ Without one of these, a session opened by path or with another working directory
 
 Use `--no-session` for an ephemeral run. An ephemeral session cannot be resumed after Pi exits.
 
+### Session list cache
+
+Session listings cache titles, metadata, and searchable user and assistant text under `~/.pi/agent/cache/session-list-v1/` (or the configured agent directory).
+Deleting a session does not remove its cached text, so remove the cache too if you need to erase those copies.
+You can delete the cache directory safely; Pi rebuilds it without changing session files.
+
+Unchanged logs reuse the cache across Pi restarts.
+The first listing and changed logs require scanning; cached rows use the picker's existing progressive loading.
+Session logs remain authoritative: invalid or unavailable cache entries fall back to scanning.
+The cache does not change the session format or search behavior.
+
 ## Export or share a session
 
 Use `/export` to write the current session as HTML or JSONL. Use `/share` to upload it and get a viewer link. By default, Pi uses a Radius artifact when Radius authentication is configured; otherwise, it uses a private GitHub gist. Set [`sessionShareDestination`](settings.md#sessions-and-context) to `gist` or `radius` to force one destination.
