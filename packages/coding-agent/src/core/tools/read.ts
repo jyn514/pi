@@ -1,15 +1,16 @@
+import { StringDecoder } from "node:string_decoder";
+import { setImmediate } from "node:timers/promises";
 import type { ImageContent, ModelImageResizeOptions, TextContent } from "@earendil-works/pi-ai";
 import { constants } from "fs";
 import { access as fsAccess, open as fsOpen, readFile as fsReadFile } from "fs/promises";
 import { type Static, Type } from "typebox";
-import { TextDecoder } from "util";
 import { processImage } from "../../utils/image-process.ts";
 import { detectSupportedImageMimeTypeFromFile } from "../../utils/mime.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { resolveReadPathAsync } from "./path-utils.ts";
 import { readRenderers } from "./renderers/read.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult } from "./truncate.ts";
 
 const readSchema = Type.Object({
 	path: Type.String({ description: "Path to the file to read (relative or absolute)" }),
@@ -51,23 +52,28 @@ export interface ReadToolDetails {
  * Override these to delegate file reading to remote systems (for example SSH).
  */
 export interface ReadOperations {
-	/** Read file contents as a Buffer */
+	/** Read file contents as a Buffer. Legacy text fallback buffers the whole file. */
 	readFile: (absolutePath: string) => Promise<Buffer>;
+	/**
+	 * Optional streaming text source. Honor the signal and release resources on completion,
+	 * failure, cancellation, and iterator disposal. Yields are decoded in bounded pieces.
+	 * Each call opens a fresh source at the beginning; EOF-relative negative limits may require two calls.
+	 */
+	readChunks?: (absolutePath: string, signal?: AbortSignal) => AsyncIterable<Uint8Array>;
 	/** Check if file is readable (throw if not) */
 	access: (absolutePath: string) => Promise<void>;
 	/** Detect image MIME type, return null or undefined for non-images */
 	detectImageMimeType?: (absolutePath: string) => Promise<string | null | undefined>;
 	/**
-	 * Stream file contents in chunks. When present, text files are read through it and only the lines
-	 * that will be shown are kept in memory; otherwise readFile loads the whole file. Stop reading when
-	 * the signal aborts; the read tool also stops consuming the stream then.
+	 * Stream file contents in chunks when readChunks is not provided. Open a fresh source on each call:
+	 * EOF-relative negative limits may require two scans. Stop reading when the signal aborts.
 	 */
 	createReadStream?: (absolutePath: string, options: { signal?: AbortSignal }) => AsyncIterable<Uint8Array>;
 }
 
 const defaultReadOperations: ReadOperations = {
 	readFile: (path) => fsReadFile(path),
-	createReadStream: readLocalFileChunks,
+	readChunks: readLocalFileChunks,
 	access: (path) => fsAccess(path, constants.R_OK),
 	detectImageMimeType: detectSupportedImageMimeTypeFromFile,
 };
@@ -91,6 +97,169 @@ async function* readLocalFileChunks(path: string): AsyncIterable<Uint8Array> {
 	}
 }
 
+const READ_CHUNK_BYTES = 64 * 1024;
+
+function checkReadAbort(signal?: AbortSignal): void {
+	if (signal?.aborted) throw new Error("Operation aborted");
+}
+
+async function* legacyReadChunks(buffer: Buffer): AsyncIterable<Uint8Array> {
+	for (let position = 0; position < buffer.length; position += READ_CHUNK_BYTES) {
+		yield buffer.subarray(position, position + READ_CHUNK_BYTES);
+	}
+}
+
+/** Scan every line, but retain only a bounded selected prefix and complete output lines. */
+async function scanText(
+	chunks: AsyncIterable<Uint8Array>,
+	start: number,
+	end: number,
+	signal?: AbortSignal,
+): Promise<{ totalFileLines: number; firstLineBytes: number; truncation: TruncationResult }> {
+	const decoder = new StringDecoder("utf8");
+	let fileLine = 0;
+	let selectedRecords = 0;
+	let selectedBytes = 0;
+	let lastSelectedLineBytes = 0;
+	let firstLineBytes = 0;
+	let lineBytes = 0;
+	let linePrefix = "";
+	let fullPrefix = "";
+	const outputLines: string[] = [];
+	let outputBytes = 0;
+	let byteStoppedAt: number | undefined;
+	const selected = () => fileLine >= start && fileLine < end;
+	const finishLine = () => {
+		if (selected()) {
+			selectedRecords++;
+			lastSelectedLineBytes = lineBytes;
+			if (selectedRecords === 1) firstLineBytes = lineBytes;
+			if (byteStoppedAt === undefined && outputLines.length < DEFAULT_MAX_LINES) {
+				const bytes = lineBytes + (outputLines.length > 0 ? 1 : 0);
+				if (outputBytes + bytes <= DEFAULT_MAX_BYTES) {
+					outputLines.push(linePrefix);
+					outputBytes += bytes;
+				} else {
+					byteStoppedAt = selectedRecords;
+				}
+			}
+		}
+		fileLine++;
+		lineBytes = 0;
+		linePrefix = "";
+	};
+	const consume = (text: string) => {
+		let position = 0;
+		while (position < text.length) {
+			const newline = text.indexOf("\n", position);
+			const stop = newline < 0 ? text.length : newline;
+			if (selected()) {
+				const fragment = text.slice(position, stop);
+				const bytes = Buffer.byteLength(fragment, "utf8");
+				lineBytes += bytes;
+				selectedBytes += bytes;
+				if (lineBytes <= DEFAULT_MAX_BYTES) linePrefix += fragment;
+				if (selectedBytes <= DEFAULT_MAX_BYTES) fullPrefix += fragment;
+			}
+			if (newline < 0) break;
+			finishLine();
+			// A join separator belongs before the next selected line, not after this one.
+			if (selected() && selectedRecords > 0) {
+				selectedBytes++;
+				if (selectedBytes <= DEFAULT_MAX_BYTES) fullPrefix += "\n";
+			}
+			position = newline + 1;
+		}
+	};
+
+	const iterator = chunks[Symbol.asyncIterator]();
+	let failure: unknown;
+	let failed = false;
+	let bytesSinceYield = 0;
+	let chunksSinceYield = 0;
+	try {
+		checkReadAbort(signal);
+		while (true) {
+			checkReadAbort(signal);
+			let onAbort: (() => void) | undefined;
+			let next: IteratorResult<Uint8Array>;
+			try {
+				const aborted = new Promise<never>((_resolve, reject) => {
+					onAbort = () => reject(new Error("Operation aborted"));
+					signal?.addEventListener("abort", onAbort, { once: true });
+				});
+				next = await Promise.race([iterator.next(), aborted]);
+			} finally {
+				if (onAbort) signal?.removeEventListener("abort", onAbort);
+			}
+			checkReadAbort(signal);
+			if (next.done) break;
+			for (let position = 0; position < next.value.byteLength; position += READ_CHUNK_BYTES) {
+				checkReadAbort(signal);
+				const piece = next.value.subarray(position, position + READ_CHUNK_BYTES);
+				consume(decoder.write(piece));
+				bytesSinceYield += piece.byteLength;
+				// Synchronous custom sources and huge yields must not starve cancellation timers.
+				if (bytesSinceYield >= READ_CHUNK_BYTES * 16) {
+					await setImmediate();
+					bytesSinceYield = 0;
+				}
+			}
+			if (++chunksSinceYield >= 1024) {
+				await setImmediate();
+				chunksSinceYield = 0;
+				bytesSinceYield = 0;
+			}
+		}
+		consume(decoder.end());
+		finishLine();
+	} catch (error) {
+		failed = true;
+		failure = signal?.aborted ? new Error("Operation aborted") : error;
+	} finally {
+		try {
+			await iterator.return?.();
+		} catch (error) {
+			if (!failed) {
+				failed = true;
+				failure = error;
+			}
+		}
+	}
+	if (failed) throw failure;
+	checkReadAbort(signal);
+
+	const totalLines = selectedRecords - (selectedRecords > 0 && lastSelectedLineBytes === 0 ? 1 : 0);
+	if (selectedRecords > 0 && lastSelectedLineBytes === 0 && outputLines.length === selectedRecords) {
+		outputLines.pop();
+	}
+	const truncated = totalLines > DEFAULT_MAX_LINES || selectedBytes > DEFAULT_MAX_BYTES;
+	const firstLineExceedsLimit = truncated && firstLineBytes > DEFAULT_MAX_BYTES;
+	const content = truncated ? (firstLineExceedsLimit ? "" : outputLines.join("\n")) : fullPrefix;
+	return {
+		totalFileLines: fileLine,
+		firstLineBytes,
+		truncation: {
+			content,
+			truncated,
+			truncatedBy: !truncated
+				? null
+				: firstLineExceedsLimit ||
+						(byteStoppedAt !== undefined && byteStoppedAt <= totalLines && outputLines.length < DEFAULT_MAX_LINES)
+					? "bytes"
+					: "lines",
+			totalLines,
+			totalBytes: selectedBytes,
+			outputLines: truncated ? (firstLineExceedsLimit ? 0 : outputLines.length) : totalLines,
+			outputBytes: Buffer.byteLength(content, "utf8"),
+			lastLinePartial: false,
+			firstLineExceedsLimit,
+			maxLines: DEFAULT_MAX_LINES,
+			maxBytes: DEFAULT_MAX_BYTES,
+		},
+	};
+}
+
 export interface ReadToolOptions {
 	/** Whether to auto-resize images. Default: true */
 	autoResizeImages?: boolean;
@@ -105,125 +274,6 @@ function toReadOutput(content: (TextContent | ImageContent)[]): ReadToolOutput {
 	const text = content.find((block) => block.type === "text")?.text ?? "";
 	const image = content.find((block) => block.type === "image");
 	return image ? { type: "image", data: image.data, mimeType: image.mimeType, note: text } : text;
-}
-
-/** The lines a read shows, with the file's line count; line counts follow `text.split("\n")`. */
-interface SelectedLines {
-	totalFileLines: number;
-	truncation: TruncationResult;
-	/** Bytes of the first selected line, for the notice when it alone exceeds the byte limit. */
-	firstLineBytes: number;
-}
-
-/**
- * Whether a range can be streamed. Other values (fractional, negative limit) keep the whole-file path,
- * whose array slicing defines what they select, for example limit -1 as all lines but the last.
- */
-function isStreamableRange(offset: number | undefined, limit: number | undefined): boolean {
-	return (
-		(offset === undefined || Number.isInteger(offset)) &&
-		(limit === undefined || (Number.isInteger(limit) && limit >= 0))
-	);
-}
-
-/** Select lines from a whole file in memory: for operations without createReadStream and unusual ranges. */
-function selectLinesFromBuffer(buffer: Buffer, startLine: number, limit: number | undefined): SelectedLines {
-	const allLines = buffer.toString("utf-8").split("\n");
-	const endLine = limit === undefined ? undefined : Math.min(startLine + limit, allLines.length);
-	const truncation = truncateHead(allLines.slice(startLine, endLine).join("\n"));
-	const firstLineBytes = truncation.firstLineExceedsLimit ? Buffer.byteLength(allLines[startLine], "utf-8") : 0;
-	return { totalFileLines: allLines.length, truncation, firstLineBytes };
-}
-
-/**
- * Select lines from a file read in chunks. Only lines truncateHead can show are stored; the rest are
- * counted, so memory does not grow with the file. Stops reading when the signal aborts.
- */
-async function selectLinesFromStream(
-	chunks: AsyncIterable<Uint8Array>,
-	startLine: number,
-	limit: number | undefined,
-	signal: AbortSignal | undefined,
-): Promise<SelectedLines> {
-	const endLine = limit === undefined ? Number.POSITIVE_INFINITY : startLine + limit;
-	// Non-fatal UTF-8 that keeps a byte order mark decodes like Buffer.toString("utf-8").
-	const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-	const storedLines: string[] = [];
-	let storedBytes = 0;
-	let storedPastCaps = false;
-	let line = 0;
-	let selectedLines = 0;
-	let selectedBytes = 0;
-	let firstLineBytes = 0;
-	let lastLineEmpty = true;
-	// The selected line being read: its text, while it is stored, and its size.
-	let pieces: string[] | undefined = [];
-	let lineBytes = 0;
-	let lineHasText = false;
-
-	const appendToLine = (text: string, start: number, end: number) => {
-		lineHasText = true;
-		if (!pieces) return;
-		const piece = text.slice(start, end);
-		// A line over the byte cap is never shown, and a first line over it is only measured: never store
-		// all of a 1 GB line.
-		if (lineBytes <= DEFAULT_MAX_BYTES) pieces.push(piece);
-		lineBytes += Buffer.byteLength(piece, "utf-8");
-	};
-	const finishLine = () => {
-		if (pieces) {
-			if (selectedLines === 0) firstLineBytes = lineBytes;
-			// Storing continues one line past the caps: truncateHead ignores a trailing empty line, so the
-			// line after the cap must be there for it to decide truncation as for the full text.
-			if (storedLines.length > DEFAULT_MAX_LINES || storedBytes > DEFAULT_MAX_BYTES) storedPastCaps = true;
-			const text = pieces.join("");
-			storedBytes += Buffer.byteLength(text, "utf-8") + (storedLines.length > 0 ? 1 : 0);
-			storedLines.push(text);
-		}
-		selectedLines++;
-		lastLineEmpty = !lineHasText;
-		pieces = storedPastCaps ? undefined : [];
-		lineBytes = 0;
-		lineHasText = false;
-	};
-	const select = (text: string) => {
-		let position = 0;
-		// Start of the selected text in this piece, measured as a whole: the joined lines' size.
-		let selectionStart = -1;
-		while (true) {
-			const selected = line >= startLine && line < endLine;
-			if (selected && selectionStart === -1) selectionStart = position;
-			const newline = text.indexOf("\n", position);
-			const end = newline === -1 ? text.length : newline;
-			if (selected && end > position) appendToLine(text, position, end);
-			if (newline === -1) break;
-			if (selected) {
-				finishLine();
-				if (line + 1 === endLine) {
-					selectedBytes += Buffer.byteLength(text.slice(selectionStart, newline), "utf-8");
-					selectionStart = -1;
-				}
-			}
-			line++;
-			position = newline + 1;
-		}
-		if (selectionStart !== -1) selectedBytes += Buffer.byteLength(text.slice(selectionStart), "utf-8");
-	};
-
-	for await (const chunk of chunks) {
-		// Leaving the loop closes the stream.
-		if (signal?.aborted) throw new Error("Operation aborted");
-		select(decoder.decode(chunk, { stream: true }));
-	}
-	select(decoder.decode());
-	if (line >= startLine && line < endLine) finishLine();
-	const truncation: TruncationResult = {
-		...truncateHead(storedLines.join("\n")),
-		// truncateHead's counts for the joined selected lines, which drop a trailing empty line.
-		totalLines: selectedBytes === 0 ? 0 : selectedLines - (lastLineEmpty ? 1 : 0),
-		totalBytes: selectedBytes,
-	};
-	return { totalFileLines: line + 1, truncation, firstLineBytes };
 }
 
 export function createReadToolDefinition(
@@ -265,16 +315,18 @@ export function createReadToolDefinition(
 					(async () => {
 						try {
 							const absolutePath = await resolveReadPathAsync(path, ctx?.cwd || cwd);
-							if (aborted) return;
+							if (aborted) throw new Error("Operation aborted");
 							// Check if file exists and is readable.
 							await ops.access(absolutePath);
-							if (aborted) return;
+							if (aborted) throw new Error("Operation aborted");
 							const mimeType = ops.detectImageMimeType ? await ops.detectImageMimeType(absolutePath) : undefined;
+							if (aborted) throw new Error("Operation aborted");
 							let content: (TextContent | ImageContent)[];
 							let details: ReadToolDetails | undefined;
 							if (mimeType) {
 								// Read image as binary.
 								const buffer = await ops.readFile(absolutePath);
+								if (aborted) throw new Error("Operation aborted");
 								const processed = await processImage(buffer, mimeType, {
 									autoResizeImages,
 									resizeOptions: ctx?.model?.inputLimits?.images?.resize ?? fallbackResizeOptions,
@@ -294,29 +346,48 @@ export function createReadToolDefinition(
 									}
 								}
 							} else {
-								// Read text content. Convert offset from 1-indexed input to 0-indexed line access.
+								// Preserve slice's numeric coercion, including EOF-relative negative end indices.
 								const startLine = offset ? Math.max(0, offset - 1) : 0;
 								const startLineDisplay = startLine + 1;
-								const { totalFileLines, truncation, firstLineBytes } =
-									ops.createReadStream && isStreamableRange(offset, limit)
-										? await selectLinesFromStream(
-												ops.createReadStream(absolutePath, { signal }),
-												startLine,
-												limit,
-												signal,
-											)
-										: selectLinesFromBuffer(await ops.readFile(absolutePath), startLine, limit);
-								if (aborted) return;
-								// Check if offset is out of bounds.
+								let legacyBuffer: Buffer | undefined;
+								const source = async () => {
+									checkReadAbort(signal);
+									if (ops.readChunks) {
+										return ops.readChunks(absolutePath, signal);
+									}
+									if (ops.createReadStream) {
+										return ops.createReadStream(absolutePath, { signal });
+									}
+									legacyBuffer ??= await ops.readFile(absolutePath);
+									checkReadAbort(signal);
+									return legacyReadChunks(legacyBuffer);
+								};
+								const requestedEnd = limit === undefined ? Infinity : startLine + limit;
+								let end = Number.isNaN(requestedEnd) ? 0 : Math.trunc(requestedEnd);
+								if (end < 0 && Number.isFinite(end)) {
+									// Negative slice ends depend on EOF. Count first without retaining text.
+									const counted = await scanText(await source(), Infinity, Infinity, signal);
+									end = Math.max(0, counted.totalFileLines + end);
+								}
+								const { totalFileLines, firstLineBytes, truncation } = await scanText(
+									await source(),
+									Math.trunc(startLine),
+									Math.max(0, end),
+									signal,
+								);
 								if (startLine >= totalFileLines) {
 									throw new Error(`Offset ${offset} is beyond end of file (${totalFileLines} lines total)`);
 								}
-								// A user-specified limit is honored before truncation.
 								const userLimitedLines =
 									limit === undefined ? undefined : Math.min(startLine + limit, totalFileLines) - startLine;
 								let outputText: string;
 								if (truncation.firstLineExceedsLimit) {
 									// First line alone exceeds the byte limit. Point the model at a bash fallback.
+									if (!Number.isInteger(startLine)) {
+										// Legacy array indexing returned undefined for fractional offsets here.
+										const missingLine: string[] = [];
+										Buffer.byteLength(missingLine[startLine], "utf-8");
+									}
 									const firstLineSize = formatSize(firstLineBytes);
 									outputText = `[Line ${startLineDisplay} is ${firstLineSize}, exceeds ${formatSize(DEFAULT_MAX_BYTES)} limit. Use bash: sed -n '${startLineDisplay}p' ${path} | head -c ${DEFAULT_MAX_BYTES}]`;
 									details = { truncation };
@@ -343,12 +414,12 @@ export function createReadToolDefinition(
 								content = [{ type: "text", text: outputText }];
 							}
 
-							if (aborted) return;
+							if (aborted) throw new Error("Operation aborted");
 							signal?.removeEventListener("abort", onAbort);
 							resolve({ content, details });
-						} catch (error: any) {
+						} catch (error) {
 							signal?.removeEventListener("abort", onAbort);
-							if (!aborted) reject(error);
+							reject(aborted ? new Error("Operation aborted") : error);
 						}
 					})();
 				},

@@ -1,54 +1,35 @@
-import { execFileSync } from "child_process";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "fs";
-import type * as fsPromises from "fs/promises";
-import { tmpdir } from "os";
-import { join, resolve } from "path";
-import { pathToFileURL } from "url";
-import type * as util from "util";
-import { afterAll, describe, expect, it, vi } from "vitest";
-import { createReadToolDefinition, type ReadOperations } from "../src/core/tools/read.ts";
-import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "../src/core/tools/truncate.ts";
+import { constants } from "node:buffer";
+import { getEventListeners } from "node:events";
+import fs from "node:fs";
+import { mkdtemp, open, rm } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+	createReadTool,
+	type ReadOperations,
+	type ReadToolDetails,
+	type ReadToolInput,
+} from "../src/core/tools/read.ts";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "../src/core/tools/truncate.ts";
 
-// Runs when the read tool decodes a chunk: the file is open and partly read, so a test can change it mid-read.
-const decodeHook = vi.hoisted(() => ({ run: undefined as (() => void) | undefined }));
-vi.mock("util", async (importOriginal) => {
-	const actual = await importOriginal<typeof util>();
-	class HookedTextDecoder extends actual.TextDecoder {
-		decode(...args: Parameters<util.TextDecoder["decode"]>): string {
-			decodeHook.run?.();
-			return super.decode(...args);
-		}
-	}
-	return { ...actual, TextDecoder: HookedTextDecoder };
-});
+const virtualPath = "/virtual/pi-read-streaming.txt";
+type ReadWindow = Omit<ReadToolInput, "path">;
 
-// Runs when a file is opened, so a test can abort while the read tool opens the file.
-const openHook = vi.hoisted(() => ({ run: undefined as (() => void) | undefined }));
-vi.mock("fs/promises", async (importOriginal) => {
-	const actual = await importOriginal<typeof fsPromises>();
-	const open: typeof actual.open = (...args) => {
-		openHook.run?.();
-		return actual.open(...args);
-	};
-	return { ...actual, open };
-});
-
-// The read tool's text path before it streamed (#9654), kept as the reference the new path must match.
-function referenceRead(
-	textContent: string,
-	path: string,
-	offset: number | undefined,
-	limit: number | undefined,
-): { text: string; details: { truncation: TruncationResult } | undefined } {
-	const allLines = textContent.split("\n");
-	const totalFileLines = allLines.length;
+// Reference: read.ts at ada5881d8b7b03a157fd06f564192c0f70a5ae7b. Only bounded fixtures use this
+// whole-buffer oracle; the large-file regressions must not construct their expected text this way.
+function previousTextRead(buffer: Buffer, { offset, limit }: ReadWindow) {
+	const allLines = buffer.toString("utf-8").split("\n");
 	const startLine = offset ? Math.max(0, offset - 1) : 0;
 	const startLineDisplay = startLine + 1;
 	if (startLine >= allLines.length) {
 		throw new Error(`Offset ${offset} is beyond end of file (${allLines.length} lines total)`);
 	}
-	let selectedContent: string;
 	let userLimitedLines: number | undefined;
+	let selectedContent: string;
 	if (limit !== undefined) {
 		const endLine = Math.min(startLine + limit, allLines.length);
 		selectedContent = allLines.slice(startLine, endLine).join("\n");
@@ -57,297 +38,425 @@ function referenceRead(
 		selectedContent = allLines.slice(startLine).join("\n");
 	}
 	const truncation = truncateHead(selectedContent);
-	let outputText: string;
-	let details: { truncation: TruncationResult } | undefined;
+	let text: string;
+	let details: ReadToolDetails | undefined;
 	if (truncation.firstLineExceedsLimit) {
-		const firstLineSize = formatSize(Buffer.byteLength(allLines[startLine], "utf-8"));
-		outputText = `[Line ${startLineDisplay} is ${firstLineSize}, exceeds ${formatSize(DEFAULT_MAX_BYTES)} limit. Use bash: sed -n '${startLineDisplay}p' ${path} | head -c ${DEFAULT_MAX_BYTES}]`;
+		text = `[Line ${startLineDisplay} is ${formatSize(Buffer.byteLength(allLines[startLine], "utf-8"))}, exceeds ${formatSize(DEFAULT_MAX_BYTES)} limit. Use bash: sed -n '${startLineDisplay}p' ${virtualPath} | head -c ${DEFAULT_MAX_BYTES}]`;
 		details = { truncation };
 	} else if (truncation.truncated) {
 		const endLineDisplay = startLineDisplay + truncation.outputLines - 1;
-		const nextOffset = endLineDisplay + 1;
-		outputText = truncation.content;
-		if (truncation.truncatedBy === "lines") {
-			outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines}. Use offset=${nextOffset} to continue.]`;
-		} else {
-			outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). Use offset=${nextOffset} to continue.]`;
-		}
+		const byteNotice = truncation.truncatedBy === "bytes" ? ` (${formatSize(DEFAULT_MAX_BYTES)} limit)` : "";
+		text = `${truncation.content}\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${allLines.length}${byteNotice}. Use offset=${endLineDisplay + 1} to continue.]`;
 		details = { truncation };
 	} else if (userLimitedLines !== undefined && startLine + userLimitedLines < allLines.length) {
-		const remaining = allLines.length - (startLine + userLimitedLines);
-		const nextOffset = startLine + userLimitedLines + 1;
-		outputText = `${truncation.content}\n\n[${remaining} more lines in file. Use offset=${nextOffset} to continue.]`;
+		text = `${truncation.content}\n\n[${allLines.length - (startLine + userLimitedLines)} more lines in file. Use offset=${startLine + userLimitedLines + 1} to continue.]`;
 	} else {
-		outputText = truncation.content;
+		text = truncation.content;
 	}
-	return { text: outputText, details };
+	return { content: [{ type: "text", text }], details, structuredContent: text };
 }
 
-type ReadOutcome = { text: string; details: unknown } | { error: string };
-
-const FILE_PATH = join(tmpdir(), "pi-read-streaming-test-missing", "file.txt");
-
-function referenceOutcome(text: string, offset: number | undefined, limit: number | undefined): ReadOutcome {
-	try {
-		return referenceRead(text, FILE_PATH, offset, limit);
-	} catch (error) {
-		return { error: (error as Error).message };
-	}
-}
-
-async function outcome(
-	run: () => Promise<{ content: { type: string; text?: string }[]; details: unknown }>,
-): Promise<ReadOutcome> {
-	try {
-		const result = await run();
-		return { text: result.content[0].text ?? "", details: result.details };
-	} catch (error) {
-		return { error: (error as Error).message };
-	}
-}
-
-/** Splits bytes into chunks of `size`, so characters and lines split at chunk ends. */
-async function* chunked(bytes: Buffer, size: number): AsyncIterable<Uint8Array> {
-	for (let position = 0; position < bytes.length; position += size) {
-		yield bytes.subarray(position, position + size);
-	}
-}
-
-function streamingOps(bytes: Buffer, chunkSize: number): ReadOperations {
-	return {
-		readFile: async () => {
-			throw new Error("readFile must not be used when createReadStream is present");
-		},
+function streamedTool(data: Buffer, chunkSize: number) {
+	const operations: ReadOperations = {
 		access: async () => {},
-		createReadStream: () => chunked(bytes, chunkSize),
+		readFile: async () => {
+			throw new Error("Text must not use the whole-buffer reader");
+		},
+		async *readChunks(path) {
+			expect(path).toBe(virtualPath);
+			for (let index = 0; index < data.length; index += chunkSize) {
+				yield data.subarray(index, index + chunkSize);
+			}
+		},
 	};
+	return createReadTool("/", { operations });
 }
 
-function readWith(ops: ReadOperations, offset: number | undefined, limit: number | undefined): Promise<ReadOutcome> {
-	const tool = createReadToolDefinition(process.cwd(), { operations: ops });
-	return outcome(() =>
-		tool.execute("call", { path: FILE_PATH, offset, limit }, undefined, undefined, undefined as never),
-	);
+const smallFixtures = [
+	{ name: "empty", data: Buffer.alloc(0) },
+	{ name: "plain", data: Buffer.from("first\nsecond\nthird") },
+	{ name: "terminal LF", data: Buffer.from("first\nsecond\n") },
+	{ name: "blank records", data: Buffer.from("\n\nfirst\n\n") },
+	{ name: "CRLF and BOM", data: Buffer.from("\ufefffirst\r\nsecond\r\n") },
+	{ name: "multibyte UTF-8", data: Buffer.from("é\n🙂漢字\nlast") },
+	{ name: "invalid UTF-8", data: Buffer.from([0xf0, 0x9f, 0x0a, 0x80, 0xc0, 0xaf, 0x0a, 0xe2, 0x82]) },
+];
+const windows: ReadWindow[] = [
+	{},
+	{ offset: 1 },
+	{ offset: 0 },
+	{ offset: -1 },
+	{ offset: 2 },
+	{ offset: 99 },
+	{ limit: 0 },
+	{ limit: 1 },
+	{ limit: 2 },
+	{ limit: -1 },
+	{ limit: -2.5 },
+	{ limit: -99 },
+	{ offset: 2, limit: -3 },
+	{ offset: 2, limit: 1 },
+	{ offset: 2, limit: 99 },
+	{ offset: 1.5, limit: 2.5 },
+];
+
+async function expectParity(data: Buffer, chunkSize: number, window: ReadWindow) {
+	let expected: ReturnType<typeof previousTextRead>;
+	try {
+		expected = previousTextRead(data, window);
+	} catch (error) {
+		if (!(error instanceof Error)) throw error;
+		await expect(streamedTool(data, chunkSize).execute("parity", { path: virtualPath, ...window })).rejects.toThrow(
+			error.message,
+		);
+		return;
+	}
+	const actual = await streamedTool(data, chunkSize).execute("parity", { path: virtualPath, ...window });
+	expect(actual).toEqual(expected);
 }
 
-function lines(count: number, make: (i: number) => string): string {
-	return Array.from({ length: count }, (_, i) => make(i)).join("\n");
-}
+afterEach(() => vi.restoreAllMocks());
 
-const FIFTY_KB_OF_LINES = `${lines(512, () => "y".repeat(99))}y`;
+describe("read streaming", () => {
+	it.each(smallFixtures)("preserves previous results for $name across chunk boundaries", async ({ data }) => {
+		for (const chunkSize of [1, 2, 7, 65536]) {
+			for (const window of windows) await expectParity(data, chunkSize, window);
+		}
+	});
 
-// Inputs around the boundaries the notices and truncation depend on.
-const TEXT_CASES: Record<string, string> = {
-	empty: "",
-	"no trailing newline": "alpha\nbeta\ngamma",
-	"trailing newline": "alpha\nbeta\n",
-	CRLF: "alpha\r\nbeta\r\n\r\ngamma\r\n",
-	"multi-byte characters and UTF-8 byte order mark": "\uFEFFé€😀\nñ\u{10348}字\n😀😀😀",
-	"2001 lines": lines(2001, (i) => `line ${i}`),
-	// truncateHead drops a trailing empty line: the empty line at the line cap must not end the stored lines.
-	"2001 lines, an empty line and more": `${lines(2001, (i) => `line ${i}`)}\n\nmore`,
-	"first line over 50KB": `${"é".repeat(DEFAULT_MAX_BYTES / 2 + 1)}\nsecond`,
-	"line over 50KB after short lines": `a\nb\n${"z".repeat(60 * 1024)}\nc`,
-	// 50KB + 1 byte: truncated, yet every line fits, so truncateHead reports truncatedBy "lines".
-	"exactly 50KB and a trailing newline": `${FIFTY_KB_OF_LINES}\n`,
-	"exactly 50KB, an empty line and more": `${FIFTY_KB_OF_LINES}\n\nmore`,
-	"multi-byte characters over 50KB": lines(700, (i) => `${i} ${"€😀".repeat(13)}`),
-};
-
-describe("read tool streaming", () => {
-	const tempDir = mkdtempSync(join(tmpdir(), "pi-read-streaming-"));
-	afterAll(() => rmSync(tempDir, { recursive: true, force: true }));
-
-	it("gives the same output as the whole-file algorithm", async () => {
-		for (const [name, text] of Object.entries(TEXT_CASES)) {
-			const bytes = Buffer.from(text, "utf-8");
-			const total = text.split("\n").length;
-			for (const offset of [undefined, 2, 3, total, total + 1]) {
-				for (const limit of [undefined, 0, 1, total]) {
-					const expected = referenceOutcome(text, offset, limit);
-					for (const chunkSize of [1, 4096]) {
-						const label = `${name}, offset ${offset}, limit ${limit}, chunks of ${chunkSize}`;
-						expect(await readWith(streamingOps(bytes, chunkSize), offset, limit), label).toEqual(expected);
-					}
+	it("preserves output-limit boundaries, trailing newlines, and truncation precedence", async () => {
+		const fixtures = [
+			"x".repeat(DEFAULT_MAX_BYTES),
+			`${"x".repeat(DEFAULT_MAX_BYTES)}\n`,
+			"x".repeat(DEFAULT_MAX_BYTES + 1),
+			`${"x".repeat(DEFAULT_MAX_BYTES - 1)}\nx`,
+			`${"x".repeat(DEFAULT_MAX_BYTES - 2)}\nx\n`,
+			"🙂".repeat(DEFAULT_MAX_BYTES / 4 + 1),
+			"\n".repeat(DEFAULT_MAX_LINES),
+			"\n".repeat(DEFAULT_MAX_LINES + 1),
+			"x\n".repeat(DEFAULT_MAX_LINES),
+			"x\n".repeat(DEFAULT_MAX_LINES + 1),
+			`${"x\n".repeat(DEFAULT_MAX_LINES)}${"y".repeat(DEFAULT_MAX_BYTES + 1)}`,
+		];
+		for (const text of fixtures) {
+			const data = Buffer.from(text);
+			for (const chunkSize of [7, 4096, data.length + 1]) {
+				for (const window of [
+					{},
+					{ limit: 0 },
+					{ limit: 1 },
+					{ offset: 2 },
+					{ limit: DEFAULT_MAX_LINES },
+					{ offset: 1.5, limit: 2.5 },
+				]) {
+					await expectParity(data, chunkSize, window);
 				}
 			}
 		}
 	});
 
-	it("keeps details key order, which session files serialize", async () => {
-		const text = TEXT_CASES["2001 lines"];
-		const streamed = (await readWith(streamingOps(Buffer.from(text), 4096), 1, undefined)) as { details: unknown };
-		const expected = referenceOutcome(text, 1, undefined) as { details: unknown };
-		expect(JSON.stringify(streamed.details)).toBe(JSON.stringify(expected.details));
-	});
+	it.each([{ offset: 2, limit: 1 }, { limit: -1 }, { offset: 2, limit: -3 }])(
+		"keeps old whole-buffer adapters on the same text-selection path (%j)",
+		async (window) => {
+			const data = Buffer.from("first\nsecond\nthird\n");
+			const readFile = vi.fn(async () => data);
+			const tool = createReadTool("/", { operations: { access: async () => {}, readFile } });
+			const result = await tool.execute("fallback", { path: virtualPath, ...window });
+			expect(result).toEqual(previousTextRead(data, window));
+			expect(readFile).toHaveBeenCalledExactlyOnceWith(virtualPath);
+		},
+	);
 
-	it("decodes multi-byte characters split across chunks and invalid UTF-8 like Buffer.toString", async () => {
-		const bytes = Buffer.concat([
-			Buffer.from("aé€😀\n😀b\u{10348}\n", "utf-8"),
-			Buffer.from([0x61, 0xc3, 0x0a, 0xe2, 0x82, 0x0a, 0xff, 0xfe, 0x80, 0xf0, 0x9f, 0x98, 0x0a, 0xed, 0xa0, 0x80]),
-		]);
-		for (const chunkSize of [1, 2, 3]) {
-			expect(await readWith(streamingOps(bytes, chunkSize), undefined, undefined)).toEqual(
-				referenceOutcome(bytes.toString("utf-8"), undefined, undefined),
-			);
-		}
-	});
-
-	it("uses readFile for operations without createReadStream and for fractional or negative ranges", async () => {
-		const text = "one\ntwo\nthree\nfour";
-		const ops: ReadOperations = { readFile: async () => Buffer.from(text), access: async () => {} };
-		const withStream: ReadOperations = { ...streamingOps(Buffer.from(text), 1), readFile: ops.readFile };
-		for (const [offset, limit] of [
-			[undefined, undefined],
-			[2, 1],
-			[9, undefined],
-		] as const) {
-			expect(await readWith(ops, offset, limit)).toEqual(referenceOutcome(text, offset, limit));
-		}
-		// Array slicing defines these: limit -1 selects all lines but the last.
-		for (const [offset, limit] of [
-			[2.5, 1],
-			[undefined, -1],
-			[1, 1.5],
-		] as const) {
-			expect(await readWith(withStream, offset, limit)).toEqual(referenceOutcome(text, offset, limit));
-		}
-	});
-
-	it("reads local files through the default stream", async () => {
-		const path = join(tempDir, "local.txt");
-		const text = lines(3000, (i) => `${i} ${"w".repeat(i % 40)}`);
-		writeFileSync(path, text);
-		const tool = createReadToolDefinition(tempDir);
-		for (const [offset, limit] of [
-			[undefined, undefined],
-			[1500, 10],
-		] as const) {
-			const result = await outcome(() =>
-				tool.execute("call", { path, offset, limit }, undefined, undefined, undefined as never),
-			);
-			expect(result).toEqual(referenceRead(text, path, offset, limit));
-		}
-		await expect(tool.execute("call", { path: tempDir }, undefined, undefined, undefined as never)).rejects.toThrow(
-			"EISDIR",
+	it("uses the binary reader rather than the optional text stream for images", async () => {
+		const data = Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==",
+			"base64",
 		);
+		const readFile = vi.fn(async () => data);
+		const readChunks = vi.fn(() => {
+			throw new Error("Image used text stream");
+		});
+		const tool = createReadTool("/", {
+			operations: { access: async () => {}, detectImageMimeType: async () => "image/png", readFile, readChunks },
+		});
+		const result = await tool.execute("binary-image", { path: virtualPath });
+		expect(result.content.find((block) => block.type === "image")?.mimeType).toBe("image/png");
+		expect(readFile).toHaveBeenCalledExactlyOnceWith(virtualPath);
+		expect(readChunks).not.toHaveBeenCalled();
 	});
 
-	it("reads a local file up to its size when opened, like fs.readFile", async () => {
-		const path = join(tempDir, "growing.txt");
-		// Larger than one 64 KB stream chunk, so the append lands before the stream reaches the end.
-		writeFileSync(path, `head\n${"x".repeat(200_000)}`);
-		decodeHook.run = () => {
-			decodeHook.run = undefined;
-			appendFileSync(path, "\nadded");
-		};
-		const tool = createReadToolDefinition(tempDir);
-		const result = await tool.execute("call", { path, limit: 1 }, undefined, undefined, undefined as never);
-		expect(result.content[0]).toEqual({
-			type: "text",
-			text: "head\n\n[1 more lines in file. Use offset=2 to continue.]",
+	it("bounds decoder inputs even when an adapter yields a large chunk", async () => {
+		const data = Buffer.alloc(4 * 1024 * 1024, "x");
+		const writes = vi.spyOn(StringDecoder.prototype, "write");
+		const result = await streamedTool(data, data.length).execute("large-yield", { path: virtualPath });
+		expect(result.details?.truncation?.totalBytes).toBe(data.length);
+		expect(result.details?.truncation?.firstLineExceedsLimit).toBe(true);
+		// A generous resource bound, not an assertion of the implementation's exact chunk size.
+		expect(
+			Math.max(
+				...writes.mock.calls.map(([chunk]) =>
+					typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength,
+				),
+			),
+		).toBeLessThanOrEqual(1024 * 1024);
+	});
+
+	it("counts and discards a selected line larger than V8's string limit", async () => {
+		const chunk = Buffer.alloc(65536, "x");
+		const repetitions = Math.ceil((constants.MAX_STRING_LENGTH + 1) / chunk.length);
+		const lineBytes = repetitions * chunk.length;
+		let closed = false;
+		const tool = createReadTool("/", {
+			operations: {
+				access: async () => {},
+				readFile: async () => {
+					throw new Error("Unexpected whole-file read");
+				},
+				async *readChunks() {
+					try {
+						yield Buffer.from("before\n");
+						for (let index = 0; index < repetitions; index++) yield chunk;
+						yield Buffer.from("\nafter");
+					} finally {
+						closed = true;
+					}
+				},
+			},
+		});
+		const result = await tool.execute("huge-line", { path: virtualPath, offset: 2, limit: 1 });
+		expect(result.structuredContent).toContain(`[Line 2 is ${formatSize(lineBytes)}, exceeds 50.0KB limit.`);
+		expect(result.details?.truncation).toEqual({
+			content: "",
+			truncated: true,
+			truncatedBy: "bytes",
+			totalLines: 1,
+			totalBytes: lineBytes,
+			outputLines: 0,
+			outputBytes: 0,
+			lastLinePartial: false,
+			firstLineExceedsLimit: true,
+			maxLines: DEFAULT_MAX_LINES,
+			maxBytes: DEFAULT_MAX_BYTES,
+		});
+		expect(closed).toBe(true);
+	}, 60000);
+
+	it("skips a huge line without retaining it before the requested offset", async () => {
+		const chunk = Buffer.alloc(65536, "x");
+		const tool = createReadTool("/", {
+			operations: {
+				access: async () => {},
+				readFile: async () => {
+					throw new Error("Unexpected whole-file read");
+				},
+				async *readChunks() {
+					for (let index = 0; index < 2048; index++) yield chunk;
+					yield Buffer.from("\nafter\nlast");
+				},
+			},
+		});
+		const result = await tool.execute("huge-prefix", { path: virtualPath, offset: 2, limit: 1 });
+		expect(result).toEqual({
+			content: [{ type: "text", text: "after\n\n[1 more lines in file. Use offset=3 to continue.]" }],
+			details: undefined,
+			structuredContent: "after\n\n[1 more lines in file. Use offset=3 to continue.]",
 		});
 	});
 
-	// #11956
-	it("rejects without an unhandled stream error when aborted while opening a local file", async () => {
-		const path = join(tempDir, "abort-on-open.txt");
-		writeFileSync(path, "line\n");
+	it("does not open a source for a pre-aborted invocation", async () => {
 		const controller = new AbortController();
-		openHook.run = () => {
-			openHook.run = undefined;
-			controller.abort();
-		};
-		const uncaught: unknown[] = [];
-		const onUncaught = (error: unknown) => uncaught.push(error);
-		process.on("uncaughtException", onUncaught);
-		try {
-			const tool = createReadToolDefinition(tempDir);
-			await expect(tool.execute("call", { path }, controller.signal, undefined, undefined as never)).rejects.toThrow(
-				"Operation aborted",
-			);
-			// The stream's 'error' would be emitted on a later tick.
-			await new Promise((resolve) => setTimeout(resolve, 20));
-		} finally {
-			process.off("uncaughtException", onUncaught);
-			openHook.run = undefined;
-		}
-		expect(uncaught).toEqual([]);
-	});
-
-	it("stops reading a local file when aborted mid-read", async () => {
-		const path = join(tempDir, "abort-mid-read.txt");
-		// Many 64 KB stream chunks, so the abort lands with most of the file unread.
-		writeFileSync(path, "x".repeat(1024 * 1024));
-		const controller = new AbortController();
-		let decodedChunks = 0;
-		decodeHook.run = () => {
-			decodedChunks++;
-			controller.abort();
-		};
-		try {
-			const tool = createReadToolDefinition(tempDir);
-			await expect(tool.execute("call", { path }, controller.signal, undefined, undefined as never)).rejects.toThrow(
-				"Operation aborted",
-			);
-			await new Promise((resolve) => setTimeout(resolve, 20));
-		} finally {
-			decodeHook.run = undefined;
-		}
-		expect(decodedChunks).toBe(1);
-	});
-
-	it("reads a 200 MB line with a 64 MB heap", () => {
-		// A child process, so a regression that stores the whole line runs out of memory instead of passing.
-		const sourceResolverUrl = pathToFileURL(resolve(__dirname, "../src/experimental/source-resolver.ts")).href;
-		const readToolUrl = pathToFileURL(resolve(__dirname, "../src/core/tools/read.ts")).href;
-		const script = `
-			import { createReadToolDefinition } from ${JSON.stringify(readToolUrl)};
-			// 64 KB chunks, as fs streams them: larger decoded strings live outside the V8 heap and its limit.
-			const chunk = Buffer.alloc(64 * 1024, "x");
-			async function* createReadStream() { for (let i = 0; i < 3200; i++) yield chunk; }
-			const operations = { readFile: async () => Buffer.alloc(0), access: async () => {}, createReadStream };
-			const tool = createReadToolDefinition(process.cwd(), { operations });
-			const result = await tool.execute("call", { path: "big.log" });
-			process.stdout.write(result.content[0].text);
-		`;
-		const output = execFileSync(
-			process.execPath,
-			["--max-old-space-size=64", "--import", sourceResolverUrl, "--input-type=module", "--eval", script],
-			{ encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] },
+		controller.abort();
+		const access = vi.fn(async () => {});
+		const readFile = vi.fn(async () => Buffer.alloc(0));
+		const readChunks = vi.fn(async function* () {});
+		const tool = createReadTool("/", { operations: { access, readFile, readChunks } });
+		await expect(tool.execute("abort-before", { path: virtualPath }, controller.signal)).rejects.toThrow(
+			"Operation aborted",
 		);
-		expect(output).toBe(
-			`[Line 1 is 200.0MB, exceeds 50.0KB limit. Use bash: sed -n '1p' big.log | head -c ${DEFAULT_MAX_BYTES}]`,
-		);
+		expect(access).not.toHaveBeenCalled();
+		expect(readChunks).not.toHaveBeenCalled();
+		expect(readFile).not.toHaveBeenCalled();
 	});
 
-	it("stops consuming the stream when aborted", async () => {
+	it("rejects promptly on abort while iterator cleanup continues", async () => {
+		const waiting = Promise.withResolvers<void>();
+		const cleanupStarted = Promise.withResolvers<void>();
+		const allowCleanup = Promise.withResolvers<void>();
 		const controller = new AbortController();
-		let chunksRead = 0;
 		let closed = false;
-		const ops: ReadOperations = {
-			readFile: async () => Buffer.alloc(0),
-			access: async () => {},
-			async *createReadStream(_path, { signal }) {
-				expect(signal).toBe(controller.signal);
-				try {
-					while (true) {
-						chunksRead++;
-						if (chunksRead === 3) controller.abort();
-						await new Promise((resolve) => setTimeout(resolve, 1));
-						yield Buffer.from("line\n");
+		const tool = createReadTool("/", {
+			operations: {
+				access: async () => {},
+				readFile: async () => {
+					throw new Error("Unexpected whole-file read");
+				},
+				async *readChunks(_path, signal) {
+					expect(signal).toBe(controller.signal);
+					try {
+						yield Buffer.from("visible\n");
+						await new Promise<void>((resolve) => {
+							const onAbort = () => {
+								signal?.removeEventListener("abort", onAbort);
+								resolve();
+							};
+							signal?.addEventListener("abort", onAbort, { once: true });
+							waiting.resolve();
+						});
+					} finally {
+						cleanupStarted.resolve();
+						await allowCleanup.promise;
+						closed = true;
 					}
-				} finally {
-					closed = true;
-				}
+				},
 			},
-		};
-		const tool = createReadToolDefinition(process.cwd(), { operations: ops });
-		await expect(
-			tool.execute("call", { path: FILE_PATH }, controller.signal, undefined, undefined as never),
-		).rejects.toThrow("Operation aborted");
-		await new Promise((resolve) => setTimeout(resolve, 20));
+		});
+		const execution = tool.execute("abort-after-range", { path: virtualPath, limit: 1 }, controller.signal);
+		const rejected = expect(execution).rejects.toThrow("Operation aborted");
+		await waiting.promise;
+		controller.abort();
+		try {
+			await rejected;
+			await cleanupStarted.promise;
+			expect(closed).toBe(false);
+		} finally {
+			allowCleanup.resolve();
+		}
+		await vi.waitFor(() => expect(closed).toBe(true));
+		expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+	});
+
+	it.each([null, "image/png"])("preserves immediate abort of pending legacy binary I/O (%s)", async (mimeType) => {
+		const started = Promise.withResolvers<void>();
+		const buffered = Promise.withResolvers<Buffer>();
+		const controller = new AbortController();
+		const tool = createReadTool("/", {
+			operations: {
+				access: async () => {},
+				detectImageMimeType: async () => mimeType,
+				readFile: async () => {
+					started.resolve();
+					return buffered.promise;
+				},
+			},
+		});
+		const execution = tool.execute("abort-buffered", { path: virtualPath }, controller.signal);
+		await started.promise;
+		controller.abort();
+		try {
+			await expect(execution).rejects.toThrow("Operation aborted");
+		} finally {
+			// Release the non-cancellable legacy operation too; do not leave background work behind.
+			buffered.resolve(Buffer.from("unused"));
+			await nextTurn();
+		}
+		expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+	});
+
+	it("rejects a late source error rather than publishing the already collected range", async () => {
+		let closed = false;
+		const tool = createReadTool("/", {
+			operations: {
+				access: async () => {},
+				readFile: async () => Buffer.alloc(0),
+				async *readChunks() {
+					try {
+						yield Buffer.from("visible\n");
+						throw new Error("late read failure");
+					} finally {
+						closed = true;
+					}
+				},
+			},
+		});
+		await expect(tool.execute("late-error", { path: virtualPath, limit: 1 })).rejects.toThrow("late read failure");
 		expect(closed).toBe(true);
-		expect(chunksRead).toBe(3);
+	});
+
+	it("preserves a source failure when iterator cleanup also throws", async () => {
+		let cleaned = false;
+		const tool = createReadTool("/", {
+			operations: {
+				access: async () => {},
+				readFile: async () => Buffer.alloc(0),
+				readChunks: () => ({
+					[Symbol.asyncIterator]() {
+						return {
+							next: async () => {
+								throw new Error("source failure");
+							},
+							return: async () => {
+								cleaned = true;
+								throw new Error("cleanup failure");
+							},
+						};
+					},
+				}),
+			},
+		});
+		await expect(tool.execute("two-errors", { path: virtualPath })).rejects.toThrow("source failure");
+		expect(cleaned).toBe(true);
+	});
+
+	it("closes the native file stream after abort", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "pi-read-abort-"));
+		const controller = new AbortController();
+		const opened = Promise.withResolvers<fs.ReadStream>();
+		const openFile = fs.promises.open;
+		const spy = vi.spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+			const handle = await openFile(...args);
+			if (args[1] === "r") {
+				const create = handle.createReadStream.bind(handle);
+				vi.spyOn(handle, "createReadStream").mockImplementation((options) => {
+					const stream = create(options);
+					opened.resolve(stream);
+					return stream;
+				});
+			}
+			return handle;
+		});
+		// The production module uses fs/promises' named ESM export.
+		syncBuiltinESMExports();
+		try {
+			const file = await open(join(directory, "input.txt"), "w");
+			try {
+				await file.truncate(32 * 1024 * 1024);
+			} finally {
+				await file.close();
+			}
+			const execution = createReadTool(directory).execute("native-abort", { path: "input.txt" }, controller.signal);
+			const stream = await opened.promise;
+			controller.abort();
+			await expect(execution).rejects.toThrow("Operation aborted");
+			await vi.waitFor(() => expect(stream.closed).toBe(true));
+			expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+		} finally {
+			controller.abort();
+			spy.mockRestore();
+			syncBuiltinESMExports();
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps concurrent invocations' decoders and counters independent", async () => {
+		const tool = createReadTool("/", {
+			operations: {
+				access: async () => {},
+				readFile: async () => Buffer.alloc(0),
+				async *readChunks(path) {
+					const data = Buffer.from(`${path}\né🙂\nlast`);
+					for (const byte of data) {
+						await nextTurn();
+						yield Uint8Array.of(byte);
+					}
+				},
+			},
+		});
+		const paths = ["/virtual/first.txt", "/virtual/second.txt"];
+		const results = await Promise.all(paths.map((path) => tool.execute(path, { path, limit: 2 })));
+		for (const [index, result] of results.entries()) {
+			expect(result.structuredContent).toBe(
+				`${paths[index]}\né🙂\n\n[1 more lines in file. Use offset=3 to continue.]`,
+			);
+		}
 	});
 });
