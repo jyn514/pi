@@ -28,6 +28,7 @@
 - Fixed an OAuth login still being lost when pi exits during an OAuth token refresh after `/new`, `/resume`, `/fork` or an RPC `new_session`: exit waited only for the current session's credential writes. A replaced session's model runtime now starts no new OAuth refresh, and exit waits for the refreshes it already started ([#11692](https://github.com/earendil-works/pi/issues/11692))
 - Fixed the startup update check for git packages installed over ssh drawing ssh's passphrase prompt over the TUI when no ssh agent holds the key: git commands whose output pi reads now run ssh with `BatchMode=yes` unless `GIT_SSH_COMMAND` is set ([#8417](https://github.com/earendil-works/pi/issues/8417), [#13081](https://github.com/earendil-works/pi/pull/13081))
 - Fixed standalone Bun builds failing bytecode generation for extension aliases by compiling ES module bytecode.
+- Fixed native text reads allocating entire files before offset and output limits were applied, including oversized single lines.
 - Fixed normal session completion skipping `agent_before_settle` handlers and RPC prompts cancelled during preflight receiving no response.
 
 ## [1.10.0] - 2026-12-11
