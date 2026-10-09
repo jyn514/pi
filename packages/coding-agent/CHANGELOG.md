@@ -6,6 +6,7 @@
 
 - Added the `markdown.showLinkUrls` setting ("Show link URLs" in `/settings`) to print link targets next to clickable links
 - Added `ModelRuntime.dispose()`, which stops a model runtime's catalog refreshes and auth resolution and resolves when its credential writes in progress have finished. `AgentSessionRuntime` calls it on a model runtime that a session replacement retires; a factory that gives every session the same model runtime keeps it usable, and must not return a retired one again ([#11692](https://github.com/earendil-works/pi/issues/11692))
+- Added `toolPreviewLines` to control collapsed tool-result previews; `0` hides previews while retaining expansion, warnings, and tool headers. Write/edit call previews are unchanged.
 - Added `ctx.resolveSkillCommand()` so input handlers can resolve loaded `/skill:name` commands without duplicating Pi's parsing or resource discovery.
 
 ### Changed
