@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { McpClient, StdioTransport } from "../src/index.ts";
@@ -10,15 +11,6 @@ const exitingWrapper = fileURLToPath(new URL("./fixtures/exiting-wrapper-server.
 const escapingLauncher = fileURLToPath(new URL("./fixtures/escaping-launcher-server.mjs", import.meta.url));
 const exitingHost = fileURLToPath(new URL("./fixtures/exiting-host.mjs", import.meta.url));
 
-function isAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
 async function waitFor(condition: () => boolean, timeoutMs = 2_000): Promise<boolean> {
 	const deadline = Date.now() + timeoutMs;
 	while (!condition()) {
@@ -26,6 +18,25 @@ async function waitFor(condition: () => boolean, timeoutMs = 2_000): Promise<boo
 		await new Promise((resolve) => setTimeout(resolve, 10));
 	}
 	return true;
+}
+
+function isProcessRunning(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+		throw error;
+	}
+	if (process.platform !== "linux") return true;
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		// kill(pid, 0) also succeeds for zombies awaiting reaping by the host's PID 1.
+		// The command name can contain spaces or parentheses; the state follows its final ')'.
+		return stat.slice(stat.lastIndexOf(")") + 2)[0] !== "Z";
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+		throw error;
+	}
 }
 
 describe("StdioTransport", () => {
@@ -67,20 +78,17 @@ describe("StdioTransport", () => {
 				else await new Promise((resolve) => setTimeout(resolve, 10));
 			}
 			expect(grandchild).toBeTypeOf("number");
+			expect(isProcessRunning(grandchild as number)).toBe(true);
 
 			const startedAt = Date.now();
 			await client.close();
 			expect(Date.now() - startedAt).toBeLessThan(5_000);
-			let alive = true;
-			for (let i = 0; i < 100 && alive; i++) {
-				try {
-					process.kill(grandchild as number, 0);
-					await new Promise((resolve) => setTimeout(resolve, 20));
-				} catch {
-					alive = false;
-				}
+			let running = isProcessRunning(grandchild as number);
+			for (let i = 0; i < 100 && running; i++) {
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				running = isProcessRunning(grandchild as number);
 			}
-			expect(alive).toBe(false);
+			expect(running).toBe(false);
 		},
 		10_000,
 	);
@@ -104,12 +112,12 @@ describe("StdioTransport", () => {
 				return helper !== undefined;
 			});
 			expect(helper).toBeTypeOf("number");
-			expect(await waitFor(() => !isAlive(serverPid))).toBe(true);
+			expect(await waitFor(() => !isProcessRunning(serverPid))).toBe(true);
 			try {
-				expect(isAlive(helper as number)).toBe(true);
+				expect(isProcessRunning(helper as number)).toBe(true);
 
 				await transport.close();
-				expect(await waitFor(() => !isAlive(helper as number))).toBe(true);
+				expect(await waitFor(() => !isProcessRunning(helper as number))).toBe(true);
 				expect(closeEvents).toBe(1);
 			} finally {
 				try {
@@ -147,7 +155,7 @@ describe("StdioTransport", () => {
 			// The deadline: the stdin grace (capped at closeTimeoutMs) plus closeTimeoutMs.
 			expect(Date.now() - startedAt).toBeGreaterThanOrEqual(200);
 			expect(closeEvents).toBe(1);
-			expect(isAlive(helper as number)).toBe(true);
+			expect(isProcessRunning(helper as number)).toBe(true);
 		} finally {
 			try {
 				process.kill(helper as number, "SIGKILL");
@@ -161,7 +169,7 @@ describe("StdioTransport", () => {
 		const helper = Number(/helper (\d+)/.exec(output)?.[1]);
 		expect(helper).toBeGreaterThan(0);
 		try {
-			expect(await waitFor(() => !isAlive(helper))).toBe(true);
+			expect(await waitFor(() => !isProcessRunning(helper))).toBe(true);
 		} finally {
 			try {
 				process.kill(helper, "SIGKILL");
@@ -187,7 +195,7 @@ describe("StdioTransport", () => {
 			expect(helper).toBeTypeOf("number");
 			try {
 				expect(await waitFor(() => closed)).toBe(true);
-				expect(await waitFor(() => !isAlive(helper as number))).toBe(true);
+				expect(await waitFor(() => !isProcessRunning(helper as number))).toBe(true);
 			} finally {
 				try {
 					process.kill(helper as number, "SIGKILL");
