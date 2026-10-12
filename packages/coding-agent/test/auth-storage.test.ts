@@ -140,8 +140,13 @@ describe("AuthStorage", () => {
 		const lockGranted = new Promise<void>((resolve) => {
 			grantLock = resolve;
 		});
+		let notifyLockRequested: (() => void) | undefined;
+		const lockRequested = new Promise<void>((resolve) => {
+			notifyLockRequested = resolve;
+		});
 		const release = vi.fn(async () => {});
 		const lockSpy = vi.spyOn(lockfile, "lock").mockImplementation(async () => {
+			notifyLockRequested?.();
 			await lockGranted;
 			return release;
 		});
@@ -150,6 +155,8 @@ describe("AuthStorage", () => {
 		const first = storage.read("anthropic", { signal: firstController.signal });
 		const second = storage.read("anthropic", { signal: secondController.signal });
 
+		await lockRequested;
+		expect(lockSpy).toHaveBeenCalledTimes(1);
 		firstController.abort();
 		await expect(first).rejects.toMatchObject({ name: "AbortError" });
 		grantLock?.();
