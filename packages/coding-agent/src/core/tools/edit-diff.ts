@@ -6,6 +6,7 @@ import * as Diff from "diff";
 import { constants } from "fs";
 import { access, readFile } from "fs/promises";
 import { splitBom } from "../../utils/text.ts";
+import { SETTINGS_DEFAULTS } from "../settings-defaults.ts";
 import { resolveToCwd } from "./path-utils.ts";
 
 export function normalizeToLF(text: string): string {
@@ -438,7 +439,7 @@ export function generateUnifiedPatch(path: string, oldContent: string, newConten
 export function generateDiffString(
 	oldContent: string,
 	newContent: string,
-	contextLines = 4,
+	contextLines: number = SETTINGS_DEFAULTS.editContextLines,
 ): { diff: string; firstChangedLine: number | undefined } {
 	const lineNumWidth = String(Math.max(countLines(oldContent), countLines(newContent))).length;
 	const { output, firstChangedLine } = formatDisplayDiff(
@@ -594,8 +595,8 @@ export interface EditDiff {
 }
 
 /**
- * Unchanged lines diffed on each side of a replacement. Well above the 4 context lines shown, so jsdiff
- * aligns a change within its window as it would over the whole file.
+ * Minimum unchanged lines diffed on each side of a replacement. The window grows for larger display
+ * context, while this margin helps jsdiff align a change as it would over the whole file.
  */
 const DIFF_WINDOW_MARGIN_LINES = 32;
 
@@ -609,14 +610,14 @@ export function generateEditDiff(
 	baseContent: string,
 	newContent: string,
 	replacements: TextReplacement[],
-	contextLines = 4,
+	contextLines: number = SETTINGS_DEFAULTS.editContextLines,
 ): EditDiff {
 	const lineNumWidth = String(Math.max(countLines(baseContent), countLines(newContent))).length;
 	const skipMarker = ` ${"".padStart(lineNumWidth, " ")} ...`;
 	const output: string[] = [];
 	const hunks: Diff.StructuredPatchHunk[] = [];
 	let firstChangedLine: number | undefined;
-	for (const window of getDiffWindows(baseContent, replacements)) {
+	for (const window of getDiffWindows(baseContent, replacements, contextLines)) {
 		const oldText = baseContent.slice(window.oldStart, window.oldEnd);
 		const newText = newContent.slice(window.newStart, window.newEnd);
 		const shown = formatDisplayDiff(
@@ -631,7 +632,7 @@ export function generateEditDiff(
 		if (output.at(-1) === skipMarker && shown.output[0] === skipMarker) shown.output.shift();
 		// A loop, not push(...lines): spreading a replacement of many lines overflows the call stack.
 		for (const line of shown.output) output.push(line);
-		const patch = Diff.structuredPatch(path, path, oldText, newText, undefined, undefined, { context: contextLines });
+		const patch = Diff.structuredPatch(path, path, oldText, newText, undefined, undefined, { context: 4 });
 		for (const hunk of patch.hunks) {
 			hunks.push({ ...hunk, oldStart: hunk.oldStart + window.oldLine, newStart: hunk.newStart + window.newLine });
 		}
@@ -660,7 +661,8 @@ function lineStartBefore(text: string, offset: number): number {
 }
 
 /** Whole-line windows with margin around the replacements, which are sorted and disjoint; overlapping windows merge. */
-function getDiffWindows(baseContent: string, replacements: TextReplacement[]): DiffWindow[] {
+function getDiffWindows(baseContent: string, replacements: TextReplacement[], contextLines: number): DiffWindow[] {
+	const margin = Math.max(DIFF_WINDOW_MARGIN_LINES, contextLines);
 	const windows: DiffWindow[] = [];
 	// Offset and line deltas of the replacements before the current one, and a line-counting cursor.
 	let offsetDelta = 0;
@@ -670,11 +672,11 @@ function getDiffWindows(baseContent: string, replacements: TextReplacement[]): D
 	for (const replacement of replacements) {
 		const matchEnd = replacement.matchIndex + replacement.matchLength;
 		let start = lineStartBefore(baseContent, replacement.matchIndex);
-		for (let i = 0; i < DIFF_WINDOW_MARGIN_LINES && start > 0; i++) {
+		for (let i = 0; i < margin && start > 0; i++) {
 			start = lineStartBefore(baseContent, start - 1);
 		}
 		let end = matchEnd;
-		for (let i = 0; i <= DIFF_WINDOW_MARGIN_LINES && end < baseContent.length; i++) {
+		for (let i = 0; i <= margin && end < baseContent.length; i++) {
 			const lineFeed = baseContent.indexOf("\n", i === 0 ? Math.max(matchEnd - 1, replacement.matchIndex) : end);
 			end = lineFeed === -1 ? baseContent.length : lineFeed + 1;
 		}
@@ -721,6 +723,7 @@ export async function computeEditsDiff(
 	path: string,
 	edits: Edit[],
 	cwd: string,
+	contextLines: number = SETTINGS_DEFAULTS.editContextLines,
 ): Promise<EditDiffResult | EditDiffError> {
 	const absolutePath = resolveToCwd(path, cwd);
 
@@ -742,7 +745,7 @@ export async function computeEditsDiff(
 		const { baseContent, newContent, replacements } = applyEditsToNormalizedContent(normalizedContent, edits, path);
 
 		// Generate the diff
-		const { diff, firstChangedLine } = generateEditDiff(path, baseContent, newContent, replacements);
+		const { diff, firstChangedLine } = generateEditDiff(path, baseContent, newContent, replacements, contextLines);
 		return { diff, firstChangedLine };
 	} catch (err) {
 		return { error: err instanceof Error ? err.message : String(err) };
