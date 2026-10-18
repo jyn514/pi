@@ -192,6 +192,35 @@ describe("post-login model discovery", () => {
 		expect(login.showError).not.toHaveBeenCalled();
 	});
 
+	it("reports llama.cpp model selection without claiming an auth file for an in-memory store", async () => {
+		harness = await createHarness();
+		vi.useFakeTimers();
+		const session = harness.session;
+		const model = harness.getModel();
+		const unknownModel = { ...model, id: "unknown", provider: "unknown", api: "unknown" };
+		vi.spyOn(session, "model", "get").mockReturnValue(unknownModel);
+		vi.spyOn(session.modelRuntime, "getAvailableSnapshot").mockReturnValue([{ ...model, provider: "llama.cpp" }]);
+		vi.spyOn(session.modelRuntime, "refresh").mockResolvedValue({ aborted: false, errors: new Map() });
+		const context = {
+			session,
+			updateAvailableProviderCount: vi.fn(),
+			footer: { invalidate: vi.fn() },
+			updateEditorBorderColor: vi.fn(),
+			showStatus: vi.fn(),
+			showError: vi.fn(),
+			showWarning: vi.fn(),
+			maybeWarnAboutAnthropicSubscriptionAuth: vi.fn(),
+			ui: { requestRender: vi.fn() },
+		};
+
+		await complete.call(context, "llama.cpp", "llama.cpp", "api_key", unknownModel);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(context.showStatus).toHaveBeenLastCalledWith(
+			"Saved API key for llama.cpp. Use /model to select a llama.cpp model. Credentials saved.",
+		);
+		expect(context.showError).not.toHaveBeenCalled();
+	});
+
 	it("reports an empty catalog only after refresh", async () => {
 		const login = await startLogin();
 		await login.discover([]);
