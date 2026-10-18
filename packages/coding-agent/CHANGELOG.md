@@ -6,6 +6,7 @@
 
 - Added the `markdown.showLinkUrls` setting ("Show link URLs" in `/settings`) to print link targets next to clickable links
 - Added `ModelRuntime.dispose()`, which stops a model runtime's catalog refreshes and auth resolution and resolves when its credential writes in progress have finished. `AgentSessionRuntime` calls it on a model runtime that a session replacement retires; a factory that gives every session the same model runtime keeps it usable, and must not return a retired one again ([#11692](https://github.com/earendil-works/pi/issues/11692))
+- Added fenced pending-input handoff and awaitable fresh-input admission to sessions and extension command contexts, plus `allowedWhilePaused` control commands.
 - Added `toolPreviewLines` to control collapsed tool-result previews; `0` hides previews while retaining expansion, warnings, and tool headers. Write/edit call previews are unchanged.
 - Added `ctx.resolveSkillCommand()` so input handlers can resolve loaded `/skill:name` commands without duplicating Pi's parsing or resource discovery.
 
@@ -28,6 +29,7 @@
 - Fixed the footer walking every session entry on every frame to find the session name: the lookup keeps its answer and walks only entries appended since ([#11567](https://github.com/earendil-works/pi/issues/11567), [#13078](https://github.com/earendil-works/pi/pull/13078))
 - Fixed an OAuth login still being lost when pi exits during an OAuth token refresh after `/new`, `/resume`, `/fork` or an RPC `new_session`: exit waited only for the current session's credential writes. A replaced session's model runtime now starts no new OAuth refresh, and exit waits for the refreshes it already started ([#11692](https://github.com/earendil-works/pi/issues/11692))
 - Fixed the startup update check for git packages installed over ssh drawing ssh's passphrase prompt over the TUI when no ssh agent holds the key: git commands whose output pi reads now run ssh with `BatchMode=yes` unless `GIT_SSH_COMMAND` is set ([#8417](https://github.com/earendil-works/pi/issues/8417), [#13081](https://github.com/earendil-works/pi/pull/13081))
+- Fixed pending-input loss after recording or deferred-preflight failures, overlapping prompts falsely reporting started, and handoff observer failures invalidating captured work.
 - Fixed standalone Bun builds failing bytecode generation for extension aliases by compiling ES module bytecode.
 - Fixed native text reads allocating entire files before offset and output limits were applied, including oversized single lines.
 - Fixed normal session completion skipping `agent_before_settle` handlers and RPC prompts cancelled during preflight receiving no response.
