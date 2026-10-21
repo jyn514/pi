@@ -456,6 +456,18 @@ export class Container implements Component {
 		}
 	}
 
+	/** Read a child's relative start from the last same-width render, without rendering. */
+	getChildRow(child: Component, width: number): number | undefined {
+		const layout = this.childLines;
+		if (layout?.width !== width || !this.children.includes(child)) return undefined;
+		let row = 0;
+		for (let index = 0; index < layout.children.length; index++) {
+			if (layout.children[index] === child) return row;
+			row += layout.parts[index]!.length;
+		}
+		return undefined;
+	}
+
 	handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
 		if (event.y < 0 || event.y >= event.height) return undefined;
 		const layout =
@@ -880,6 +892,7 @@ export abstract class TuiBase extends Container implements TUI {
 						this.setFocus(topVisible?.component ?? entry.preFocus);
 					}
 					if (this.overlayStack.length === 0) this.hideTerminalCursor();
+					this.onOverlayRemoved(component);
 					this.requestRender();
 				}
 			},
@@ -949,6 +962,9 @@ export abstract class TuiBase extends Container implements TUI {
 		};
 	}
 
+	/** Notify specialized renderers after an overlay is permanently removed and focus is restored. */
+	protected onOverlayRemoved(_component: Component): void {}
+
 	/** Hide the topmost overlay and restore previous focus. */
 	hideOverlay(): void {
 		const overlay = this.overlayStack[this.overlayStack.length - 1];
@@ -962,6 +978,7 @@ export abstract class TuiBase extends Container implements TUI {
 			this.setFocus(topVisible?.component ?? overlay.preFocus);
 		}
 		if (this.overlayStack.length === 0) this.hideTerminalCursor();
+		this.onOverlayRemoved(overlay.component);
 		this.requestRender();
 	}
 
