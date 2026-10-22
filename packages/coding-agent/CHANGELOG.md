@@ -6,6 +6,8 @@
 
 - Added the `markdown.showLinkUrls` setting ("Show link URLs" in `/settings`) to print link targets next to clickable links
 - Added `ModelRuntime.dispose()`, which stops a model runtime's catalog refreshes and auth resolution and resolves when its credential writes in progress have finished. `AgentSessionRuntime` calls it on a model runtime that a session replacement retires; a factory that gives every session the same model runtime keeps it usable, and must not return a retired one again ([#11692](https://github.com/earendil-works/pi/issues/11692))
+- Added optional `renderHistorical` message-renderer registration for cheap, extension-formatted historical headings.
+- Show bounded path or command previews in collapsed historical tool headings without constructing tool bodies.
 - Preview the opening reasoning line in collapsed headings for thinking-only assistant entries.
 - Show pre-compaction history as lazy collapsed headings across the selected branch, and search original completed transcript text in fullscreen mode without opening older bodies.
 - Added `editContextLines` to configure unchanged lines in new edit previews and results, plus `contextLines` for SDK edit tools. The default remains `4`; `0` shows only changes.
@@ -32,6 +34,7 @@
 - Fixed the footer walking every session entry on every frame to find the session name: the lookup keeps its answer and walks only entries appended since ([#11567](https://github.com/earendil-works/pi/issues/11567), [#13078](https://github.com/earendil-works/pi/pull/13078))
 - Fixed an OAuth login still being lost when pi exits during an OAuth token refresh after `/new`, `/resume`, `/fork` or an RPC `new_session`: exit waited only for the current session's credential writes. A replaced session's model runtime now starts no new OAuth refresh, and exit waits for the refreshes it already started ([#11692](https://github.com/earendil-works/pi/issues/11692))
 - Fixed the startup update check for git packages installed over ssh drawing ssh's passphrase prompt over the TUI when no ssh agent holds the key: git commands whose output pi reads now run ssh with `BatchMode=yes` unless `GIT_SSH_COMMAND` is set ([#8417](https://github.com/earendil-works/pi/issues/8417), [#13081](https://github.com/earendil-works/pi/pull/13081))
+- Expand tool output, reasoning, summaries, and custom-message details when opening historical entries, without changing live expansion settings.
 - Keep normal message colors and tool-status backgrounds on collapsed historical headings instead of dimming the entire older transcript.
 - Fixed pending-input loss after recording or deferred-preflight failures, overlapping prompts falsely reporting started, and handoff observer failures invalidating captured work.
 - Fixed standalone Bun builds failing bytecode generation for extension aliases by compiling ES module bytecode.
