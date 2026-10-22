@@ -154,6 +154,7 @@ describe("InteractiveMode.setToolsExpanded", () => {
 			builtInHeader: header,
 			loadedResourcesContainer: { children: [loadedResourcesChild] },
 			chatContainer: { children: [chatChild] },
+			historicalContainer: new Container(),
 			pendingMessagesContainer: { children: [] },
 			ui: { requestRender: vi.fn() },
 			showStatus: vi.fn(),
@@ -183,6 +184,7 @@ describe("InteractiveMode pending user bash output", () => {
 			toolOutputExpanded: false,
 			loadedResourcesContainer: new Container(),
 			chatContainer: new Container(),
+			historicalContainer: new Container(),
 			pendingMessagesContainer,
 			pendingBashComponents,
 			compactionQueuedMessages: [],
@@ -484,6 +486,7 @@ describe("InteractiveMode.showExtensionCustom", () => {
 			disposeActiveSelector: vi.fn(),
 			...extensionDialogState(),
 			// The rest of resetExtensionUI is not under test here.
+			closeTranscriptSearch: vi.fn(),
 			clearExtensionTerminalInputListeners: vi.fn(),
 			setExtensionFooter: vi.fn(),
 			setExtensionHeader: vi.fn(),
