@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added optional `renderHistorical` message-renderer registration for cheap, extension-formatted historical headings.
+- Show bounded path or command previews in collapsed historical tool headings without constructing tool bodies.
 - Preview the opening reasoning line in collapsed headings for thinking-only assistant entries.
 - Show pre-compaction history as lazy collapsed headings across the selected branch, and search original completed transcript text in fullscreen mode without opening older bodies.
 - Added `editContextLines` to configure unchanged lines in new edit previews and results, plus `contextLines` for SDK edit tools. The default remains `4`; `0` shows only changes.
@@ -18,6 +20,7 @@
 
 ### Fixed
 
+- Expand tool output, reasoning, summaries, and custom-message details when opening historical entries, without changing live expansion settings.
 - Keep normal message colors and tool-status backgrounds on collapsed historical headings instead of dimming the entire older transcript.
 - Fixed pending-input loss after recording or deferred-preflight failures, overlapping prompts falsely reporting started, and handoff observer failures invalidating captured work.
 - Fixed standalone Bun builds failing bytecode generation for extension aliases by compiling ES module bytecode.
