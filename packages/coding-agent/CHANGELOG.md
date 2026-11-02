@@ -16,6 +16,7 @@
 
 ### Changed
 
+- Codemode now limits each text, return, or console emission to 10000 estimated tokens by default, with no implicit combined cap. Use `max_call_output_tokens` to change that limit and `max_combined_output_tokens` (or its `max_output_tokens` alias) for an explicit combined cap.
 - Moved enhanced edit-match diagnostics to the dotfiles extension. Built-in edit execution and previews now use plain match errors; successful edits, native previews, and `editContextLines` stay unchanged.
 
 ### Fixed
