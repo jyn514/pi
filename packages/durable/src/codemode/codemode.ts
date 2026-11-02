@@ -119,7 +119,7 @@ type Start = {
 	/** Namespaces whose tools may still arrive (`ToolNamespace.pending`): the script calls their tools by name. */
 	pendingNamespaces: string[];
 	globals: { name: string; spread: boolean }[];
-	/** `max_output_tokens` of the script's options line, or the default. */
+	/** Resolved combined text budget, retained unchanged when this run resumes. */
 	maxOutputTokens: number;
 	store: Record<string, JsonValue>;
 };
@@ -423,6 +423,11 @@ class CodemodeCall {
 
 	private async attempt(source: string): Promise<ToolExecutionResult | ToolPark> {
 		const { code, options: sourceOptions } = parseCodemodeSource(source);
+		if (sourceOptions.maxCallOutputTokens !== undefined) {
+			return errorResult(
+				"Durable codemode does not support `max_call_output_tokens`; use `max_combined_output_tokens` for a combined output limit.",
+			);
+		}
 		const { api, context } = this;
 		const agent = await api.agent(context);
 		const tools: DeclaredTool[] = agent.callable.map((tool) => ({
@@ -459,7 +464,7 @@ class CodemodeCall {
 					tools,
 					pendingNamespaces: pending,
 					globals,
-					maxOutputTokens: sourceOptions.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+					maxOutputTokens: sourceOptions.maxCombinedOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
 					store: copyJson(store.values as JsonValue) as Record<string, JsonValue>,
 				};
 			}

@@ -28,7 +28,10 @@ const TEXT_OUTPUT_SCHEMA: CodemodeJsonSchema = { type: "string" };
 
 /** The code mode tool's description: the script environment and its globals, the same for every conversation. */
 export function codemodeDescription(models: boolean): string {
-	return models ? `${CODEMODE_DESCRIPTION}\n\n${MODELS_DESCRIPTION}` : CODEMODE_DESCRIPTION;
+	const limits = `The combined text budget defaults to 10000 tokens; set max_combined_output_tokens or its alias max_output_tokens (supply only one). Durable rejects max_call_output_tokens. The script survives a restart without rerunning finished calls.`;
+	return models
+		? `${CODEMODE_DESCRIPTION}\n\n${limits}\n\n${MODELS_DESCRIPTION}`
+		: `${CODEMODE_DESCRIPTION}\n\n${limits}`;
 }
 
 /** What a script sees of a tool: its declaration. Tools without an output schema resolve to their text output. */

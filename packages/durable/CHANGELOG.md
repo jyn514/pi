@@ -11,6 +11,7 @@
 
 - The `powershell` tool runs commands with `POWERSHELL_TELEMETRY_OPTOUT=1` unless `prepare` set it: PowerShell 7 (`pwsh`) skips its startup telemetry, which saves ~25 ms of the ~330 ms each `pwsh` command takes to start
 - A code mode script whose deadline passed while it did not run ends with "Script timed out: its deadline passed while it was not running." (was "... while it was interrupted."), followed by the calls it made, as a failed script lists them, and its `details` list them too (they were empty)
+- Code mode accepts `max_combined_output_tokens` as the canonical name of its aggregate text budget, retaining `max_output_tokens` as an alias and its 10,000-token default. It rejects the CLI's `max_call_output_tokens` option before starting a script; existing run checkpoints keep their recorded aggregate budgets.
 
 ### Fixed
 

@@ -135,7 +135,7 @@ export const CODEMODE_DOCS_PATH = join(getDocsPath(), "codemode.md");
 
 /** The fixed part of the description; the details live in {@link CODEMODE_DOCS_PATH}. */
 function describeScripts(models: boolean): string {
-	const reference = `When a script does not work as described: ${CODEMODE_DOCS_PATH}.`;
+	const reference = `Each text(), return, or console call keeps up to 10000 estimated tokens by default; nested tool results are not clipped. There is no combined output cap by default. Set max_call_output_tokens or max_combined_output_tokens in @options; max_output_tokens is an alias for the combined limit (supply only one). When a script does not work as described: ${CODEMODE_DOCS_PATH}.`;
 	return models
 		? `${CODEMODE_DESCRIPTION}\n\`models\`: classifiers and image generation, described in the same file. ${reference}`
 		: `${CODEMODE_DESCRIPTION}\n${reference}`;
