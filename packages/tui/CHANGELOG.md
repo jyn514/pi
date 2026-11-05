@@ -10,6 +10,7 @@
 
 - `AutocompleteItem.trigger`: leading characters of an item's `value` that only opened the completion. `Editor` removes them from the text when the item is applied, and puts them back in the lines it passes to the provider while the cursor stays in the inserted token, so completion continues there. `CombinedAutocompleteProvider` sets it on `@` file items ([#12758](https://github.com/earendil-works/pi/issues/12758))
 - Added `MarkdownTheme.resolveLink` to map link hrefs to URLs a terminal can open, and `MarkdownTheme.showLinkUrls` to print link targets next to clickable links
+- Added `getBackgroundAtColumn()` and exported `getActiveBackgroundAnsi()` so composed components can preserve renderer-supplied backgrounds.
 
 ### Changed
 
