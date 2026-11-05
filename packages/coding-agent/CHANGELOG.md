@@ -14,6 +14,7 @@
 - Added fenced pending-input handoff and awaitable fresh-input admission to sessions and extension command contexts, plus `allowedWhilePaused` control commands.
 - Added `toolPreviewLines` to control collapsed tool-result previews; `0` hides previews while retaining expansion, warnings, and tool headers. Write/edit call previews are unchanged.
 - Added `ctx.resolveSkillCommand()` so input handlers can resolve loaded `/skill:name` commands without duplicating Pi's parsing or resource discovery.
+- Added `ctx.requestReload(onComplete)` so extension commands can queue reloads at safe boundaries and receive completion after the mode finishes refreshing.
 
 ### Changed
 
