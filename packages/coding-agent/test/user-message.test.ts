@@ -37,6 +37,18 @@ describe("UserMessageComponent", () => {
 		expect(second[2]!.split(OSC133_ZONE_END)).toHaveLength(2);
 	});
 
+	test("keeps one OSC marker set with a clock across repeated renders and resize", () => {
+		initTheme("dark");
+		const component = new UserMessageComponent("hello", undefined, 1, [], 1, undefined, undefined, 0);
+		for (const width of [40, 40, 20, 20]) {
+			const output = component.render(width).join("\n");
+			expect(output.split(OSC133_ZONE_START)).toHaveLength(2);
+			expect(output.split(OSC133_ZONE_END)).toHaveLength(2);
+			expect(output.split(OSC133_ZONE_FINAL)).toHaveLength(2);
+			expect(stripAnsi(output)).toMatch(/\d{2}:\d{2}/);
+		}
+	});
+
 	test("uses configured vertical output padding", () => {
 		initTheme("dark");
 
