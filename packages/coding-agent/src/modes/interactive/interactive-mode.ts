@@ -5068,12 +5068,8 @@ export class InteractiveMode {
 		if (isExpandable(activeHeader)) {
 			activeHeader.setExpanded(expanded);
 		}
-		for (const container of [
-			this.loadedResourcesContainer,
-			this.chatContainer,
-			this.historicalContainer,
-			this.pendingMessagesContainer,
-		]) {
+		// Older entries open individually; toggling all of them would construct the entire compacted history.
+		for (const container of [this.loadedResourcesContainer, this.chatContainer, this.pendingMessagesContainer]) {
 			for (const child of container.children) {
 				if (isExpandable(child)) {
 					child.setExpanded(expanded);
