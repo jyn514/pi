@@ -210,11 +210,12 @@ export function createEditToolDefinition(
 					const editDiff = generateEditDiff(shown, baseContent, newContent, replacements, contextLines);
 					throwIfAborted();
 
-					// Splice into the original text, so untouched lines keep their line endings. Without any CR
-					// the original is the normalized text, and the normalized result is already final.
+					// Splice when CR is present, preserving line endings and literal CRs at replacement seams.
 					const finalContent =
 						bom +
-						(content === normalizedContent ? newContent : applyReplacementsToOriginal(content, replacements));
+						(!content.includes("\r") && !newContent.includes("\r")
+							? newContent
+							: applyReplacementsToOriginal(content, replacements));
 					await ops.writeFile(absolutePath, finalContent);
 					throwIfAborted();
 

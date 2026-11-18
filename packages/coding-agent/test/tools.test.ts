@@ -2593,6 +2593,45 @@ describe("edit tool CRLF handling", () => {
 		expect(content).toBe("\uFEFFfirst\r\nREPLACED\r\nthird\r\n");
 	});
 
+	describe.each([
+		{ name: "LF", ending: "\n" },
+		{ name: "CRLF", ending: "\r\n" },
+	])("literal CR in $name files", ({ ending }) => {
+		it.each([
+			{
+				name: "editing another line",
+				original: "# old\nbind alt-e 'hx config.fish\r'\n",
+				oldText: "# old",
+				newText: "# new",
+				expected: "# new\nbind alt-e 'hx config.fish\r'\n",
+			},
+			{
+				name: "editing the same line without selecting the CR",
+				original: "bind alt-e 'hx config.fish\r'\n",
+				oldText: "hx config.fish",
+				newText: "hx other.fish",
+				expected: "bind alt-e 'hx other.fish\r'\n",
+			},
+			{
+				name: "inserting a CR through newText",
+				original: "bind alt-e 'hx config.fish'\n",
+				oldText: "hx config.fish",
+				newText: "hx config.fish\r",
+				expected: "bind alt-e 'hx config.fish\r'\n",
+			},
+		])("should preserve literal CR when $name", async ({ original, oldText, newText, expected }) => {
+			const testFile = join(testDir, "literal-cr.fish");
+			writeFileSync(testFile, original.replace(/\n/g, ending));
+
+			await editTool.execute("test-literal-cr", {
+				path: testFile,
+				edits: [{ oldText, newText }],
+			});
+
+			expect(readFileSync(testFile)).toEqual(Buffer.from(expected.replace(/\n/g, ending)));
+		});
+	});
+
 	it("should preserve CRLF line endings and BOM in multi-edit mode", async () => {
 		const testFile = join(testDir, "bom-crlf-multi.txt");
 		writeFileSync(testFile, "\uFEFFfirst\r\nsecond\r\nthird\r\nfourth\r\n");
@@ -2696,9 +2735,9 @@ describe("edit tool CRLF handling", () => {
 	it("should not merge a kept lone CR with a line feed after it", async () => {
 		const cases = [
 			// Inserted text starting with LF after a kept lone CR.
-			{ edit: { oldText: "b", newText: "\nB" }, written: "a\r\n\nB\nc", diffed: "a\n\nB\nc" },
+			{ edit: { oldText: "b", newText: "\nB" }, written: "a\r\r\nB\nc", diffed: "a\r\nB\nc" },
 			// Deleted text between a kept lone CR and a kept LF.
-			{ edit: { oldText: "b", newText: "" }, written: "a\r\n\nc", diffed: "a\n\nc" },
+			{ edit: { oldText: "b", newText: "" }, written: "a\r\r\nc", diffed: "a\r\nc" },
 		];
 		for (const [index, { edit, written, diffed }] of cases.entries()) {
 			const testFile = join(testDir, `cr-seam-${index}.txt`);
@@ -2707,15 +2746,28 @@ describe("edit tool CRLF handling", () => {
 			const result = await editTool.execute("test-cr-seam", { path: testFile, edits: [edit] });
 
 			expect(readFileSync(testFile).equals(Buffer.from(written))).toBe(true);
-			expect(applyPatch("a\nb\nc", result.details?.patch ?? "")).toBe(diffed);
+			expect(applyPatch("a\rb\nc", result.details?.patch ?? "")).toBe(diffed);
 		}
 	});
 
-	it("should not merge an inserted CR line ending with a kept line feed after it", () => {
-		// Only files without LF give inserted text CR line endings, so check the seam directly.
+	it("should preserve an inserted literal CR before a kept line feed", () => {
 		const written = applyReplacementsToOriginal("a\rb\nc", [{ matchIndex: 2, matchLength: 1, newText: "\r" }]);
 
-		expect(normalizeToLF(written)).toBe("a\n\n\nc");
+		expect(written).toBe("a\r\r\r\nc");
+		expect(normalizeToLF(written)).toBe("a\r\r\nc");
+	});
+
+	it("should use LF for inserted lines when the file contains only literal CR", async () => {
+		const testFile = join(testDir, "only-literal-cr.txt");
+		writeFileSync(testFile, "a\rb");
+
+		const result = await editTool.execute("test-only-literal-cr", {
+			path: testFile,
+			edits: [{ oldText: "b", newText: "B\nC" }],
+		});
+
+		expect(readFileSync(testFile, "utf-8")).toBe("a\rB\nC");
+		expect(applyPatch("a\rb", result.details?.patch ?? "")).toBe("a\rB\nC");
 	});
 
 	it("should write content that normalizes to the diffed content for random mixed line endings", () => {

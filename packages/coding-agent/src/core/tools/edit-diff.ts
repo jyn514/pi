@@ -10,7 +10,7 @@ import { SETTINGS_DEFAULTS } from "../settings-defaults.ts";
 import { findFile, readCandidates } from "./path-utils.ts";
 
 export function normalizeToLF(text: string): string {
-	return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+	return text.replace(/\r\n/g, "\n");
 }
 
 /**
@@ -37,10 +37,9 @@ export function applyReplacementsToOriginal(originalContent: string, replacement
 	let endsWithCr = false;
 	const push = (part: string): void => {
 		if (part.length === 0) return;
-		// A CR before a seam and an LF after it would merge into one CRLF line break, for example a kept
-		// lone CR followed by inserted text that starts with LF, or both sides of a deleted range. Adding
-		// an LF turns the CR into a CRLF of its own, so the written file has the line breaks the diff shows.
-		if (endsWithCr && part[0] === "\n") parts.push("\n");
+		// A literal CR before a seam and an LF after it would become one CRLF line ending.
+		// Add a CR so normalization retains the literal CR followed by the intended newline.
+		if (endsWithCr && part[0] === "\n") parts.push("\r");
 		parts.push(part);
 		endsWithCr = part[part.length - 1] === "\r";
 	};
@@ -58,13 +57,12 @@ export function applyReplacementsToOriginal(originalContent: string, replacement
 
 /**
  * Line ending of the line containing `offset`: its own LF or CRLF, or that of the line before
- * for an unterminated last line. A lone CR only counts in files without any LF (classic Mac
- * line endings); elsewhere it is more likely a control character inside a line.
+ * for an unterminated last line. Without an LF, use LF; lone CRs are literal characters.
  */
-function getLineEndingAt(content: string, offset: number): "\r\n" | "\n" | "\r" {
+function getLineEndingAt(content: string, offset: number): "\r\n" | "\n" {
 	let lineFeed = content.indexOf("\n", offset);
 	if (lineFeed === -1) lineFeed = content.lastIndexOf("\n", offset);
-	if (lineFeed === -1) return content.includes("\r") ? "\r" : "\n";
+	if (lineFeed === -1) return "\n";
 	return content[lineFeed - 1] === "\r" ? "\r\n" : "\n";
 }
 
