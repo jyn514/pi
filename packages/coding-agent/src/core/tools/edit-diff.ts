@@ -10,7 +10,7 @@ import { SETTINGS_DEFAULTS } from "../settings-defaults.ts";
 import { resolveToCwd } from "./path-utils.ts";
 
 export function normalizeToLF(text: string): string {
-	return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+	return text.replace(/\r\n/g, "\n");
 }
 
 /**
