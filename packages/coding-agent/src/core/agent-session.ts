@@ -4477,6 +4477,7 @@ export class AgentSession {
 				getSystemPrompt: () => this.systemPrompt,
 				getSystemPromptOptions: () => this._currentBaseSystemPromptOptions(),
 				resolveSkillCommand: (text) => this.resolveSkillCommand(text),
+				isDirectToolCall: (toolCallId) => this.agent.state.pendingToolCalls.has(toolCallId),
 				executeTool: (callerId, name, args, options) => this._executeNestedToolCall(callerId, name, args, options),
 				queueAssistantOutput: (toolCallId, message, finish, signal) =>
 					this._queueAssistantOutput(toolCallId, message, finish, signal),
