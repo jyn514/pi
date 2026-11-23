@@ -941,6 +941,33 @@ describe("codemode options and store", () => {
 		expect(result.content.at(-1)).toEqual({ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" });
 	});
 
+	it("reads complete text for rewriting even when emitted output is clipped", async () => {
+		const harness = await createHarness({
+			initialActiveToolNames: ["codemode", "read", "write"],
+			extensionFactories: [createCodemodeExtension()],
+		});
+		harnesses.push(harness);
+		const original = `replace me\n${"long line of text\n".repeat(4000)}last sentinel\n`;
+		writeFileSync(join(harness.tempDir, "source.txt"), original);
+		const result = await run(
+			harness,
+			`const input = await tools.read({ path: "source.txt" });
+			text(input);
+			await tools.write({ path: "output.txt", content: input.replace("replace me", "replaced") });`,
+		);
+		const path = (result.details as unknown as CodemodeToolDetails).fullOutputPath;
+		try {
+			expect(result.isError).toBe(false);
+			expect(
+				readFileSync(join(harness.tempDir, "output.txt"), "utf8") === original.replace("replace me", "replaced"),
+			).toBe(true);
+			expect(resultText(result)).toContain("Warning: truncated output for text 1");
+			expect(path).toBeDefined();
+		} finally {
+			if (path) rmSync(path, { force: true });
+		}
+	});
+
 	it("persists store() writes as custom entries for later calls", async () => {
 		const harness = await setup();
 		expect(resultText(await run(harness, increment))).toBe("1");

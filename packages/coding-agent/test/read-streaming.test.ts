@@ -1,4 +1,3 @@
-import { constants } from "node:buffer";
 import { getEventListeners } from "node:events";
 import fs from "node:fs";
 import { mkdtemp, open, rm } from "node:fs/promises";
@@ -17,11 +16,12 @@ import {
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "../src/core/tools/truncate.ts";
 
 const virtualPath = "/virtual/pi-read-streaming.txt";
+const textLimitBytes = 16 * 1024 * 1024;
 type ReadWindow = Omit<ReadToolInput, "path">;
 
-// Reference: read.ts at ada5881d8b7b03a157fd06f564192c0f70a5ae7b. Only bounded fixtures use this
-// whole-buffer oracle; the large-file regressions must not construct their expected text this way.
-function previousTextRead(buffer: Buffer, { offset, limit }: ReadWindow) {
+// Preview reference: read.ts at ada5881d8b7b03a157fd06f564192c0f70a5ae7b. Structured output
+// now contains the selected text. Only small fixtures use this whole-buffer oracle.
+function expectedTextRead(buffer: Buffer, { offset, limit }: ReadWindow) {
 	const allLines = buffer.toString("utf-8").split("\n");
 	const startLine = offset ? Math.max(0, offset - 1) : 0;
 	const startLineDisplay = startLine + 1;
@@ -53,7 +53,7 @@ function previousTextRead(buffer: Buffer, { offset, limit }: ReadWindow) {
 	} else {
 		text = truncation.content;
 	}
-	return { content: [{ type: "text", text }], details, structuredContent: text };
+	return { content: [{ type: "text", text }], details, structuredContent: selectedContent };
 }
 
 function streamedTool(data: Buffer, chunkSize: number) {
@@ -101,9 +101,9 @@ const windows: ReadWindow[] = [
 ];
 
 async function expectParity(data: Buffer, chunkSize: number, window: ReadWindow) {
-	let expected: ReturnType<typeof previousTextRead>;
+	let expected: ReturnType<typeof expectedTextRead>;
 	try {
-		expected = previousTextRead(data, window);
+		expected = expectedTextRead(data, window);
 	} catch (error) {
 		if (!(error instanceof Error)) throw error;
 		await expect(streamedTool(data, chunkSize).execute("parity", { path: virtualPath, ...window })).rejects.toThrow(
@@ -118,7 +118,7 @@ async function expectParity(data: Buffer, chunkSize: number, window: ReadWindow)
 afterEach(() => vi.restoreAllMocks());
 
 describe("read streaming", () => {
-	it.each(smallFixtures)("preserves previous results for $name across chunk boundaries", async ({ data }) => {
+	it.each(smallFixtures)("preserves selection and preview for $name across chunk boundaries", async ({ data }) => {
 		for (const chunkSize of [1, 2, 7, 65536]) {
 			for (const window of windows) await expectParity(data, chunkSize, window);
 		}
@@ -162,7 +162,7 @@ describe("read streaming", () => {
 			const readFile = vi.fn(async () => data);
 			const tool = createReadTool("/", { operations: { access: async () => {}, readFile } });
 			const result = await tool.execute("fallback", { path: virtualPath, ...window });
-			expect(result).toEqual(previousTextRead(data, window));
+			expect(result).toEqual(expectedTextRead(data, window));
 			expect(readFile).toHaveBeenCalledExactlyOnceWith(virtualPath);
 		},
 	);
@@ -201,10 +201,10 @@ describe("read streaming", () => {
 		).toBeLessThanOrEqual(1024 * 1024);
 	});
 
-	it("counts and discards a selected line larger than V8's string limit", async () => {
+	it("rejects oversized selected text and closes the source before reading the rest", async () => {
 		const chunk = Buffer.alloc(65536, "x");
-		const repetitions = Math.ceil((constants.MAX_STRING_LENGTH + 1) / chunk.length);
-		const lineBytes = repetitions * chunk.length;
+		const repetitions = (textLimitBytes * 2) / chunk.length;
+		let produced = 0;
 		let closed = false;
 		const tool = createReadTool("/", {
 			operations: {
@@ -215,7 +215,10 @@ describe("read streaming", () => {
 				async *readChunks() {
 					try {
 						yield Buffer.from("before\n");
-						for (let index = 0; index < repetitions; index++) yield chunk;
+						for (let index = 0; index < repetitions; index++) {
+							produced++;
+							yield chunk;
+						}
 						yield Buffer.from("\nafter");
 					} finally {
 						closed = true;
@@ -223,23 +226,35 @@ describe("read streaming", () => {
 				},
 			},
 		});
-		const result = await tool.execute("huge-line", { path: virtualPath, offset: 2, limit: 1 });
-		expect(result.structuredContent).toContain(`[Line 2 is ${formatSize(lineBytes)}, exceeds 50.0KB limit.`);
-		expect(result.details?.truncation).toEqual({
-			content: "",
-			truncated: true,
-			truncatedBy: "bytes",
-			totalLines: 1,
-			totalBytes: lineBytes,
-			outputLines: 0,
-			outputBytes: 0,
-			lastLinePartial: false,
-			firstLineExceedsLimit: true,
-			maxLines: DEFAULT_MAX_LINES,
-			maxBytes: DEFAULT_MAX_BYTES,
-		});
+		await expect(tool.execute("huge-line", { path: virtualPath, offset: 2, limit: 1 })).rejects.toThrow(
+			"Requested text exceeds the 16 MiB read limit. Use offset/limit for smaller line ranges, or process the file with bash.",
+		);
+		expect(produced).toBeLessThan(repetitions);
 		expect(closed).toBe(true);
-	}, 60000);
+	});
+
+	it.each(["x", "🙂"])(
+		"returns complete %s text at the resource ceiling and rejects one extra UTF-8 byte",
+		async (unit) => {
+			const text = unit.repeat(textLimitBytes / Buffer.byteLength(unit));
+			const result = await streamedTool(Buffer.from(text), 65533).execute("ceiling", { path: virtualPath });
+			expect(result.structuredContent).toBe(text);
+			expect(result.details?.truncation?.firstLineExceedsLimit).toBe(true);
+			await expect(
+				streamedTool(Buffer.from(`${text}x`), 65533).execute("over-ceiling", { path: virtualPath }),
+			).rejects.toThrow("Requested text exceeds the 16 MiB read limit.");
+		},
+	);
+
+	it("counts selected line separators against the ceiling but excludes unrequested text", async () => {
+		const text = "x".repeat(textLimitBytes);
+		const data = Buffer.from(`${text}\nmore`);
+		const tool = streamedTool(data, 65536);
+		expect((await tool.execute("one-line", { path: virtualPath, limit: 1 })).structuredContent).toBe(text);
+		await expect(tool.execute("two-lines", { path: virtualPath, limit: 2 })).rejects.toThrow(
+			"Requested text exceeds the 16 MiB read limit.",
+		);
+	});
 
 	it("skips a huge line without retaining it before the requested offset", async () => {
 		const chunk = Buffer.alloc(65536, "x");
@@ -259,7 +274,7 @@ describe("read streaming", () => {
 		expect(result).toEqual({
 			content: [{ type: "text", text: "after\n\n[1 more lines in file. Use offset=3 to continue.]" }],
 			details: undefined,
-			structuredContent: "after\n\n[1 more lines in file. Use offset=3 to continue.]",
+			structuredContent: "after",
 		});
 	});
 
@@ -454,9 +469,7 @@ describe("read streaming", () => {
 		const paths = ["/virtual/first.txt", "/virtual/second.txt"];
 		const results = await Promise.all(paths.map((path) => tool.execute(path, { path, limit: 2 })));
 		for (const [index, result] of results.entries()) {
-			expect(result.structuredContent).toBe(
-				`${paths[index]}\né🙂\n\n[1 more lines in file. Use offset=3 to continue.]`,
-			);
+			expect(result.structuredContent).toBe(`${paths[index]}\né🙂`);
 		}
 	});
 });

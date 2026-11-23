@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createReadTool } from "../src/core/tools/read.ts";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize } from "../src/core/tools/truncate.ts";
 import { killProcessTree } from "../src/utils/shell.ts";
 
 const probeDirectory = process.env.PI_READ_NATIVE_PROBE_DIR;
@@ -26,7 +25,10 @@ interface ProbeReport {
 	baselinePeakRss: number;
 	peakRss: number;
 	peakIncrease: number;
-	cases: { text: string; details: unknown; structuredContent: unknown }[];
+	cases: (
+		| { kind: "text"; text: string; details: unknown; structuredContent: unknown }
+		| { kind: "error"; message: string }
+	)[];
 }
 
 function runProbe(directory: string): Promise<string> {
@@ -103,12 +105,28 @@ describe("native bounded-memory read", () => {
 						{ path: fixtureName, limit: 2 },
 						{ path: fixtureName, offset: 3, limit: 1 },
 					]) {
-						const result = await tool.execute("native-probe", parameters);
-						const text = result.content.find((block) => block.type === "text");
-						if (!text || text.type !== "text") throw new Error("Native read did not return text");
-						cases.push({ text: text.text, details: result.details, structuredContent: result.structuredContent });
+						try {
+							const result = await tool.execute("native-probe", parameters);
+							const text = result.content.find((block) => block.type === "text");
+							if (!text || text.type !== "text") throw new Error("Native read did not return text");
+							cases.push({
+								kind: "text",
+								text: text.text,
+								details: result.details,
+								structuredContent: result.structuredContent,
+							});
+						} catch (error) {
+							if (!(error instanceof Error)) throw error;
+							cases.push({ kind: "error", message: error.message });
+						}
 						sample();
 					}
+					// Short lines must not retain one string node per line before hitting the text ceiling.
+					const blankLines = "\n".repeat(16 * 1024 * 1024);
+					await writeFile(join(probeDirectory, "blank-lines.txt"), blankLines);
+					const blankResult = await tool.execute("blank-lines", { path: "blank-lines.txt" });
+					expect(blankResult.structuredContent).toBe(blankLines);
+					sample();
 				} finally {
 					clearInterval(sampler);
 				}
@@ -129,7 +147,7 @@ describe("native bounded-memory read", () => {
 		);
 	} else {
 		it(
-			"reads limited and oversized selected lines above V8's string limit with bounded native memory",
+			"reads limited text and rejects oversized selections above V8's string limit within the memory budget",
 			async () => {
 				const directory = await mkdtemp(join(tmpdir(), "pi-read-native-"));
 				try {
@@ -142,26 +160,15 @@ describe("native bounded-memory read", () => {
 					expect(report.peakIncrease).toBeGreaterThanOrEqual(0);
 					expect(report.peakIncrease).toBeLessThan(memoryBudgetBytes);
 					const limitedText = "visible one\nvisible two\n\n[1 more lines in file. Use offset=3 to continue.]";
-					expect(report.cases[0]).toEqual({ text: limitedText, structuredContent: limitedText });
-					const oversizedText = `[Line 3 is ${formatSize(giantBytes)}, exceeds ${formatSize(DEFAULT_MAX_BYTES)} limit. Use bash: sed -n '3p' ${fixtureName} | head -c ${DEFAULT_MAX_BYTES}]`;
+					expect(report.cases[0]).toEqual({
+						kind: "text",
+						text: limitedText,
+						structuredContent: "visible one\nvisible two",
+					});
 					expect(report.cases[1]).toEqual({
-						text: oversizedText,
-						structuredContent: oversizedText,
-						details: {
-							truncation: {
-								content: "",
-								truncated: true,
-								truncatedBy: "bytes",
-								totalLines: 1,
-								totalBytes: giantBytes,
-								outputLines: 0,
-								outputBytes: 0,
-								lastLinePartial: false,
-								firstLineExceedsLimit: true,
-								maxLines: DEFAULT_MAX_LINES,
-								maxBytes: DEFAULT_MAX_BYTES,
-							},
-						},
+						kind: "error",
+						message:
+							"Requested text exceeds the 16 MiB read limit. Use offset/limit for smaller line ranges, or process the file with bash.",
 					});
 					console.log(`Native read probe: ${JSON.stringify(report)}`);
 				} finally {
