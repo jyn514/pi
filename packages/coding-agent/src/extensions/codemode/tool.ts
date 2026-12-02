@@ -251,8 +251,6 @@ export function createCodemodeToolDefinition(
 		promptSnippet: codemodeToolSystemPromptContribution.snippet,
 		promptGuidelines: [...codemodeToolSystemPromptContribution.guidelines],
 		parameters: codemodeSchema,
-		// Scripts must not start other scripts.
-		exposure: "model-only",
 		prepareLoadout: (loadout) => prepareCodemodeLoadout(loadout, options),
 		// A script waits for the tools it calls through pending namespaces itself, so nothing has to be registered
 		// before it starts.
