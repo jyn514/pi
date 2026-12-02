@@ -30,6 +30,7 @@ import {
 	type CodemodeToolDetails,
 	createCodemodeTool,
 } from "../../src/extensions/codemode/tool.ts";
+import { createToolSearchExtension } from "../../src/extensions/tool-search/index.ts";
 import * as outputFiles from "../../src/utils/output-files.ts";
 import { createHarness, getToolResult, type Harness, type HarnessOptions } from "./harness.ts";
 
@@ -141,6 +142,87 @@ describe("AgentSession codemode tool", () => {
 		harnesses.push(harness);
 		return harness;
 	}
+
+	it("advertises only opted-in deferred tools without sending their schema", async () => {
+		const harness = await setup([
+			createToolSearchExtension(),
+			(pi) => {
+				const echo = createToolDefinitionFromAgentTool(echoTool);
+				pi.registerTool({
+					...echo,
+					name: "deferred_echo",
+					exposure: "deferred",
+					promptSnippet: "Repeat supplied text.",
+					advertiseWhenDeferred: true,
+				});
+				pi.registerTool({
+					...echo,
+					name: "quiet_echo",
+					exposure: "deferred",
+					promptSnippet: "Repeat text quietly.",
+				});
+			},
+		]);
+		const requests: { prompt: string; tools: string[] }[] = [];
+		const record = (context: TranscriptContext) => {
+			requests.push({
+				prompt: getCurrentSystemPrompt(context.messages),
+				tools: getCurrentTools(context.messages).map((tool) => tool.name),
+			});
+		};
+		const done = (context: TranscriptContext) => {
+			record(context);
+			return fauxAssistantMessage("done");
+		};
+
+		harness.setResponses([
+			(context) => {
+				record(context);
+				return fauxAssistantMessage(
+					[
+						fauxToolCall("codemode", {
+							code: 'text(await describeTool("deferred_echo")); return await tools.deferred_echo({ text: "hello" });',
+						}),
+					],
+					{ stopReason: "toolUse" },
+				);
+			},
+			done,
+		]);
+		await harness.session.prompt("Repeat hello");
+		expect(requests[0].prompt).toContain("<tools_on_demand>");
+		expect(requests[0].prompt).toContain("- deferred_echo: Repeat supplied text.");
+		expect(requests[0].prompt).toContain("Use describeTool(name) inside codemode");
+		expect(requests[0].prompt).not.toContain("quiet_echo");
+		expect(requests[0].tools).not.toContain("deferred_echo");
+		const result = resultText(codemodeResult(harness));
+		expect(result).toContain("Second paragraph.");
+		expect(result).toContain("text: string");
+		expect(result).toContain("echo: hello");
+
+		harness.session.setActiveToolsByName([]);
+		harness.setResponses([done]);
+		await harness.session.prompt("Check without a discovery tool");
+		expect(requests[2].prompt).not.toContain("deferred_echo");
+
+		harness.session.setActiveToolsByName(["tool_search"]);
+		harness.setResponses([
+			(context) => {
+				record(context);
+				return fauxAssistantMessage([fauxToolCall("tool_search", { query: "deferred_echo", limit: 1 })], {
+					stopReason: "toolUse",
+				});
+			},
+			done,
+		]);
+		await harness.session.prompt("Load the deferred echo tool");
+		expect(requests[3].tools).not.toContain("deferred_echo");
+		expect(requests[3].prompt).toContain("Use tool_search to load the tool");
+		expect(requests[3].prompt).not.toContain("Use describeTool(name) inside codemode");
+		expect(requests[4].tools).toContain("deferred_echo");
+		expect(requests[4].prompt).not.toContain("<tools_on_demand>");
+		expect(requests[4].prompt.match(/- deferred_echo: Repeat supplied text\./g)).toHaveLength(1);
+	});
 
 	it("presents callable tools per codemode.mode", async () => {
 		const harness = await setup();

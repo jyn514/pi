@@ -2077,10 +2077,17 @@ export class AgentSession {
 	private _rebuildSystemPrompt(toolNames: string[]): void {
 		const validToolNames = toolNames.filter((name) => this._toolRegistry.has(name));
 		const toolSnippets: Record<string, string> = {};
+		const advertisedDeferredTools: string[] = [];
 		for (const name of this._toolRegistry.keys()) {
 			const snippet = this._toolPromptSnippets.get(name);
-			// Tools without a snippet are not listed.
-			if (snippet) toolSnippets[name] = snippet;
+			if (!snippet) continue;
+			toolSnippets[name] = snippet;
+			if (
+				this._getToolExposure(name) === "deferred" &&
+				this._toolDefinitions.get(name)?.definition.advertiseWhenDeferred
+			) {
+				advertisedDeferredTools.push(name);
+			}
 		}
 
 		const loaderSystemPrompt = this._resourceLoader.getSystemPrompt();
@@ -2098,6 +2105,7 @@ export class AgentSession {
 			selectedTools: validToolNames,
 			hiddenTools: [...this._hiddenDeclarations],
 			toolSnippets,
+			advertisedDeferredTools,
 			toolGuidelines: Object.fromEntries(this._toolPromptGuidelines),
 		});
 	}

@@ -20,6 +20,8 @@ export interface BuildSystemPromptOptions {
 	hiddenTools?: string[];
 	/** Optional one-line tool snippets keyed by tool name. */
 	toolSnippets?: Record<string, string>;
+	/** Deferred tools that opt into a prompt listing without a declaration. */
+	advertisedDeferredTools?: string[];
 	/** Guideline bullets contributed by each tool, keyed by tool name. */
 	toolGuidelines?: Record<string, string[]>;
 	/** Additional guideline bullets appended to the default system prompt rules. */
@@ -40,6 +42,7 @@ export type NormalizedBuildSystemPromptOptions = BuildSystemPromptOptions & {
 	selectedTools: string[];
 	hiddenTools: string[];
 	toolSnippets: Record<string, string>;
+	advertisedDeferredTools: string[];
 	toolGuidelines: Record<string, string[]>;
 	promptGuidelines: string[];
 	appendSystemPrompt: string;
@@ -64,6 +67,7 @@ export function normalizeBuildSystemPromptOptions(input: BuildSystemPromptOption
 		selectedTools: [...(input.selectedTools ?? ["read", "bash", "edit", "write"])],
 		hiddenTools: [...(input.hiddenTools ?? [])],
 		toolSnippets: { ...(input.toolSnippets ?? {}) },
+		advertisedDeferredTools: [...(input.advertisedDeferredTools ?? [])],
 		toolGuidelines: Object.fromEntries(
 			Object.entries(input.toolGuidelines ?? {}).map(([name, guidelines]) => [name, [...guidelines]]),
 		),
@@ -132,6 +136,7 @@ export function buildSystemPromptSections(input: BuildSystemPromptOptions): Syst
 		selectedTools,
 		hiddenTools,
 		toolSnippets,
+		advertisedDeferredTools,
 		toolGuidelines,
 		promptGuidelines,
 		appendSystemPrompt,
@@ -158,6 +163,20 @@ export function buildSystemPromptSections(input: BuildSystemPromptOptions): Syst
 		const tools =
 			visibleTools.length > 0 ? visibleTools.map((name) => `- ${name}: ${toolSnippets[name]}`).join("\n") : "(none)";
 		promptSections.tools = `${tools}\n\nAdditional tools may be available.`;
+		const routes = [
+			declaredTools.includes("codemode")
+				? "Use describeTool(name) inside codemode for the full contract, then call the tool from codemode."
+				: undefined,
+			declaredTools.includes("tool_search") ? "Use tool_search to load the tool for a direct call." : undefined,
+		].filter(Boolean);
+		const onDemand = advertisedDeferredTools.filter((name) => toolSnippets[name] && !declaredTools.includes(name));
+		if (routes.length > 0 && onDemand.length > 0) {
+			promptSections.tools_on_demand = [
+				"These tools are not currently declared for direct calls.",
+				...routes,
+				...onDemand.map((name) => `- ${name}: ${toolSnippets[name]}`),
+			].join("\n");
+		}
 		promptSections.rules = buildRules(declaredTools, toolGuidelines, promptGuidelines);
 		promptSections.docs = `Pi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):
 - Main documentation: ${getReadmePath()}
