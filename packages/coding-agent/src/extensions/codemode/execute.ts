@@ -3,6 +3,7 @@
  * execute.lazy.ts so the sandbox runtime only loads when a script runs.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentTool, AgentToolCallOutcome, AgentToolResult } from "@earendil-works/pi-agent-core";
 import type {
 	AnyModel,
@@ -62,24 +63,28 @@ function maxCodemodeWorkers(): number {
 	const value = Number(process.env.PI_CODEMODE_MAX_WORKERS);
 	return Number.isInteger(value) && value > 0 ? value : DEFAULT_MAX_CODEMODE_WORKERS;
 }
-/**
- * How long a script waits for a free worker before failing. Bounds the wait when every worker is
- * held by a script that waits on another script, for example an in-process subagent that uses codemode.
- */
 const CODEMODE_WORKER_WAIT_MS = 60_000;
 let activeCodemodeWorkers = 0;
 /** Scripts waiting for a worker, in arrival order. */
 const codemodeWorkerWaiters: (() => void)[] = [];
 
-/**
- * Reserve one worker slot, waiting in arrival order while all are taken. Resolves with why it could
- * not reserve one: the signal aborted, or `timeoutMs` passed.
- */
-function reserveCodemodeWorker(
-	signal: AbortSignal | undefined,
-	timeoutMs: number,
-): Promise<"reserved" | "aborted" | "timeout"> {
+// A script holds its worker while it waits on a host tool. Async context follows that tool's work
+// through intermediate tools and other in-process sessions; tool call IDs do not.
+const codemodeToolDependency = new AsyncLocalStorage<{ pending: boolean; signal: AbortSignal }>();
+
+type WorkerAdmission = "reserved" | "aborted" | "timeout" | "dependent";
+
+/** Independent scripts can queue. Scripts called by a worker's pending tool must take a slot now. */
+function reserveCodemodeWorker(signal: AbortSignal | undefined, timeoutMs: number): Promise<WorkerAdmission> {
 	if (signal?.aborted) return Promise.resolve("aborted");
+	const dependency = codemodeToolDependency.getStore();
+	if (dependency?.pending && !dependency.signal.aborted) {
+		// The configured cap can change at runtime. Give older requests any newly available slots first.
+		admitCodemodeWorkers();
+		if (activeCodemodeWorkers >= maxCodemodeWorkers()) return Promise.resolve("dependent");
+		activeCodemodeWorkers++;
+		return Promise.resolve("reserved");
+	}
 	return new Promise((resolve) => {
 		const settle = (outcome: "reserved" | "aborted" | "timeout") => {
 			clearTimeout(timer);
@@ -589,7 +594,15 @@ export async function executeCodemode(
 			const callStartedAt = performance.now();
 			// Only tools from ctx.tools are callable, so ctx is set here.
 			if (!ctx) throw new Error("Tool calls need a session");
-			const outcome = await ctx.executeTool(tool.name, args, { signal: callSignal });
+			const dependency = { pending: true, signal: callSignal };
+			const outcome = await codemodeToolDependency.run(dependency, async () => {
+				try {
+					return await ctx.executeTool(tool.name, args, { signal: callSignal });
+				} finally {
+					// Detached async work can inherit the context, but no longer holds up the script.
+					dependency.pending = false;
+				}
+			});
 			record.id = outcome.toolCall.id;
 			record.durationMs = performance.now() - callStartedAt;
 			if (outcome.isError) {
@@ -614,9 +627,11 @@ export async function executeCodemode(
 		const error =
 			admission === "aborted"
 				? `Script aborted: ${reason instanceof Error ? reason.message : "Execution aborted"}`
-				: deadline <= CODEMODE_WORKER_WAIT_MS
-					? `Script timed out: Execution timed out after ${deadline} ms while waiting for a free codemode worker`
-					: `No codemode worker became free within ${CODEMODE_WORKER_WAIT_MS / 1000} seconds. All ${maxCodemodeWorkers()} workers, shared by every session in this process, are held by other scripts. Retry after they finish.`;
+				: admission === "dependent"
+					? "Cannot start a nested codemode script: no codemode worker is free, and a running script is waiting for this tool call. Run the new script after the calling script finishes."
+					: deadline <= CODEMODE_WORKER_WAIT_MS
+						? `Script timed out: Execution timed out after ${deadline} ms while waiting for a free codemode worker`
+						: `No codemode worker became free within ${CODEMODE_WORKER_WAIT_MS / 1000} seconds. All ${maxCodemodeWorkers()} workers, shared by every session in this process, are held by other scripts. Retry after they finish.`;
 		return {
 			content: [
 				{ type: "text", text: `Script failed\nWall time ${waited} seconds\nOutput:\n` },

@@ -131,7 +131,9 @@ describe("codemode worker admission", () => {
 	// #10748, #11184: a concurrent burst runs two workers at a time and queues the rest.
 	it("queues a concurrent burst behind two workers", async () => {
 		const results: Awaited<ReturnType<typeof run>>[] = [];
-		const pending = Array.from({ length: 6 }, () => run("return 1").then((result) => results.push(result)));
+		const pending = Array.from({ length: 6 }, (_, index) =>
+			run(`return ${index}`).then((result) => results.push(result)),
+		);
 		for (let released = 0; released < 4; released++) {
 			await vi.waitFor(() => {
 				expect(terminations.size).toBe(2);
@@ -143,6 +145,10 @@ describe("codemode worker admission", () => {
 		}
 		await Promise.all(pending);
 		expect(results.every((result) => result.isError === undefined)).toBe(true);
+		// The first two workers can finish in either order. The others are admitted one by one.
+		for (let index = 2; index < results.length; index++) {
+			expect(results[index].content).toContainEqual({ type: "text", text: String(index) });
+		}
 		expect(terminations.size).toBe(2);
 	});
 

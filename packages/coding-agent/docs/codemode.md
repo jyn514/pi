@@ -265,6 +265,12 @@ for (const block of result.output) {
 
 - A script's VM has 256 MB of memory. Running out throws `InternalError: out of memory`; filter or aggregate large data instead of accumulating it.
 - On Bun, stopping a script or reaching its deadline ends the call promptly, but a built-in that does not poll QuickJS's interrupt handler can keep computing in its worker until it returns.
-- At most two codemode workers may be alive across all sessions in one pi process; `PI_CODEMODE_MAX_WORKERS` changes the limit. A cancelled worker occupies its slot until it exits. At capacity, new scripts wait for a free worker in arrival order. A script that gets no worker within 60 seconds, or before its `timeout_ms`, fails without running.
+- At most two codemode workers may be alive across all sessions in one Pi process; `PI_CODEMODE_MAX_WORKERS` changes the limit.
+  A cancelled worker occupies its slot until it exits.
+  At capacity, independent scripts wait for a free worker in arrival order.
+  A script that gets no worker within 60 seconds, or before its `timeout_ms`, fails without running.
 - A script that waits on a promise that can never settle (no tool call pending) fails immediately, since there are no timers.
-- Scripts cannot start other `codemode` scripts.
+- Scripts cannot call `tools.codemode()` directly, but extensions can call active `codemode` through `ctx.executeTool()`.
+  While a script waits for a tool, calls made from that tool's async work (including an in-process child session) can take a free worker but fail without running if none is free.
+  This prevents them from waiting for the worker held by the calling script.
+  Once the tool returns, background work it started can queue like any other independent call.

@@ -356,7 +356,7 @@ describe("AgentSession MCP integration", () => {
 		// Exec was activated for the codemode-exposed server; MCP tools are never declared.
 		expect(harness.session.getActiveToolNames()).toEqual(["codemode"]);
 		expect(declaredToolNames(harness)).toEqual(["codemode"]);
-		expect(nestedToolNames(harness)).toEqual([searchName, "mcp__docs__fail", "mcp__docs__shot"]);
+		expect(nestedToolNames(harness)).toEqual(["codemode", searchName, "mcp__docs__fail", "mcp__docs__shot"]);
 		// The description lists neither the server nor its tools; scripts search for them.
 		const codemode = harness.session.agent.state.tools.find((tool) => tool.name === "codemode");
 		expect(codemode?.description).not.toContain("mcp__docs");
@@ -563,7 +563,7 @@ return { uris: listed.resources.map((r) => r.uri), text: read.contents[0].text }
 
 		// `search` is declared, `shot` is only callable from codemode, `fail` keeps the server's `hidden`.
 		expect(declaredToolNames(harness)).toEqual(["codemode", "mcp__docs__search"]);
-		expect(nestedToolNames(harness)).toEqual(["mcp__docs__search", "mcp__docs__shot"]);
+		expect(nestedToolNames(harness)).toEqual(["codemode", "mcp__docs__search", "mcp__docs__shot"]);
 		const codemode = harness.session.agent.state.tools.find((tool) => tool.name === "codemode");
 		expect(codemode?.description).not.toContain("mcp__docs__shot");
 		expect(codemode?.description).not.toContain("mcp__docs__fail");
@@ -921,13 +921,13 @@ return [...new Set(await Promise.all(names.map(async (name) => (await describeNa
 		expect(notifications).toEqual(["MCP servers are still connecting; their tools become available once connected."]);
 	});
 
-	it("does not let codemode call itself or inactive direct tools", async () => {
+	it("exposes active codemode but not inactive direct MCP tools to extension tools", async () => {
 		const { harness } = await setup("direct");
 		harness.setResponses([fauxAssistantMessage("ready")]);
 		await harness.session.prompt("start");
 		harness.session.setActiveToolsByName(["codemode", "mcp__docs__search"]);
 
-		expect(nestedToolNames(harness)).toEqual(["mcp__docs__search"]);
+		expect(nestedToolNames(harness)).toEqual(["codemode", "mcp__docs__search"]);
 	});
 
 	it("finds tools from scripts with searchTools() and describeTool()", async () => {
