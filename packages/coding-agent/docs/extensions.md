@@ -2968,6 +2968,11 @@ SDK hosts add [`createAssistantOutputExtension()`](sdk.md#assistant-output) to t
 - `deferred`: like `codemode`, but the `codemode` section lists only its namespace; `tool_search` can find and activate it.
 - `hidden`: registered but unreachable. Re-register a tool with `exposure: "hidden"` to withdraw it, since tools cannot be unregistered.
 
+A deferred tool can set `advertiseWhenDeferred: true` together with `promptSnippet`.
+Pi's default system prompt then lists the tool's name and snippet without sending its schema, as long as `codemode` or `tool_search` is available.
+Use `describeTool(name)` in codemode for the full description and signature, or `tool_search` to load the tool for direct calls.
+Once directly declared, the tool uses the normal tools list instead.
+
 `namespace: { name, aliases, description, instructions }` groups related tools, as MCP servers do. Codemode lists a namespace in one line with its `description`. `instructions` holds longer usage guidance; it is not listed, and codemode scripts see it with `api(name)` (when short) and `describeNamespace(name)`. `aliases` are other names scripts may look the namespace up by, for example the server name `docs` for `mcp__docs`; a name and the same name as a script identifier (`my-docs`, `my_docs`) match alike.
 
 Registering a `direct` or `model-only` tool activates it unless it sets `defaultActive: false`; the other exposures are not activated on registration. The active set (`pi.getActiveTools()`, `pi.setActiveTools()`) is the set of tools declared to the model, except active tools whose declarations `prepareLoadout` hides. `pi.getAllTools()` reports each tool's `exposure`, `namespace`, `annotations`, and `reachesTools`.
