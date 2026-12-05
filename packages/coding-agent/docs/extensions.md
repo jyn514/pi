@@ -900,6 +900,8 @@ Coverage depends on provider and transport. Some providers report empty headers 
 
 Fired for each parsed provider stream event before Pi normalizes it. Notification-only and not persisted.
 
+OpenAI Responses, Azure OpenAI Responses, and Codex save finalized provider web searches as `webSearch` blocks in the assistant message. Each block contains the reported action and status, not the fetched page. Pi replays the blocks in order when the provider and API match. These blocks do not trigger Pi tool execution.
+
 ```typescript
 pi.on("provider_stream_event", (event, ctx) => {
   // event.provider, event.api, event.model

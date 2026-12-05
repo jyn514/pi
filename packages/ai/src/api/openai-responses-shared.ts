@@ -31,6 +31,7 @@ import type {
 	ToolCall,
 	TranscriptContext,
 	Usage,
+	WebSearchContent,
 } from "../types.ts";
 import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import type { AssistantMessageEventStream } from "../utils/event-stream.ts";
@@ -392,6 +393,8 @@ function renderResponsesTranscript<TApi extends Api>(
 						id: msgId,
 						phase: parsedSignature?.phase,
 					} satisfies ResponseOutputMessage);
+				} else if (block.type === "webSearch") {
+					output.push(block.item);
 				} else if (block.type === "toolCall") {
 					const toolCall = block as ToolCall;
 					const [callId, itemIdRaw] = toolCall.id.split("|");
@@ -538,6 +541,7 @@ type ToolCallInput =
 type ResponsesOutputSlot =
 	| { type: "thinking"; block: ThinkingContent; contentIndex: number }
 	| { type: "text"; block: TextContent; contentIndex: number }
+	| { type: "webSearch"; block: WebSearchContent }
 	| { type: "toolCall"; block: ToolCall; contentIndex: number; input: ToolCallInput };
 
 type ToolCallOutputSlot = Extract<ResponsesOutputSlot, { type: "toolCall" }>;
@@ -576,6 +580,13 @@ export async function processResponsesStream<TApi extends Api>(
 		});
 	};
 	const createSlot = (outputIndex: number, item: ResponseOutputItem): ResponsesOutputSlot | undefined => {
+		if (item.type === "web_search_call") {
+			const block: WebSearchContent = { type: "webSearch", item };
+			output.content.push(block);
+			const slot = { type: "webSearch", block } satisfies ResponsesOutputSlot;
+			outputSlots.set(outputIndex, slot);
+			return slot;
+		}
 		if (item.type === "reasoning") {
 			const block: ThinkingContent = { type: "thinking", thinking: "" };
 			output.content.push(block);
@@ -668,6 +679,11 @@ export async function processResponsesStream<TApi extends Api>(
 	): void => {
 		sawTerminalResponseEvent = true;
 		backfillReasoningSignatures(response.output ?? []);
+		for (const [index, item] of (response.output ?? []).entries()) {
+			if (item.type !== "web_search_call") continue;
+			const slot = getSlot(index, "webSearch");
+			if (slot?.block.item.id === item.id) slot.block.item = item;
+		}
 		appendReasoningRemovals(output, response.input_transformations);
 		if (response?.id) {
 			output.responseId = response.id;
@@ -791,7 +807,9 @@ export async function processResponsesStream<TApi extends Api>(
 			applyMessagePhaseStopReason(item);
 			const slot = getOrCreateSlot(event.output_index, item);
 
-			if (item.type === "reasoning" && slot?.type === "thinking") {
+			if (item.type === "web_search_call" && slot?.type === "webSearch") {
+				slot.block.item = item;
+			} else if (item.type === "reasoning" && slot?.type === "thinking") {
 				const summaryText = item.summary?.map((s) => s.text).join("\n\n") || "";
 				const contentText = item.content?.map((c) => c.text).join("\n\n") || "";
 				slot.block.thinking = summaryText || contentText || slot.block.thinking;
@@ -857,6 +875,13 @@ export async function processResponsesStream<TApi extends Api>(
 	}
 	if (!sawTerminalResponseEvent) {
 		throw new Error("OpenAI Responses stream ended before a terminal response event");
+	}
+	// The added event may be a placeholder without an action. Only replay finalized records.
+	for (let i = output.content.length - 1; i >= 0; i--) {
+		const block = output.content[i];
+		if (block.type === "webSearch" && (block.item.status === "in_progress" || block.item.status === "searching")) {
+			output.content.splice(i, 1);
+		}
 	}
 	// The agent runs every tool call in the final message. Refuse to hand over calls whose
 	// output_item.done never arrived: their arguments may be cut off or mixed up, e.g. when a

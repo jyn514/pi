@@ -1,4 +1,5 @@
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
+import type { ResponseFunctionWebSearch } from "openai/resources/responses/responses.js";
 import type { AnthropicOptions } from "./api/anthropic-messages.ts";
 import type { AzureOpenAIResponsesOptions } from "./api/azure-openai-responses.ts";
 import type { BedrockOptions } from "./api/bedrock-converse-stream.ts";
@@ -461,6 +462,12 @@ export interface ThinkingContent {
 	redacted?: boolean;
 }
 
+/** A web search run by the Responses provider, not a local tool awaiting a result. */
+export interface WebSearchContent {
+	type: "webSearch";
+	item: ResponseFunctionWebSearch;
+}
+
 export interface ImageContent {
 	type: "image";
 	data: string; // base64 encoded image data
@@ -616,7 +623,7 @@ export interface UserMessage {
 
 export interface AssistantMessage {
 	role: "assistant";
-	content: (TextContent | ThinkingContent | ToolCall)[];
+	content: (TextContent | ThinkingContent | WebSearchContent | ToolCall)[];
 	api: Api;
 	provider: ProviderId;
 	model: string;

@@ -119,12 +119,15 @@ export function transformMessages<TApi extends Api>(
 		// Assistant messages need transformation check
 		if (msg.role === "assistant") {
 			const assistantMsg = msg as AssistantMessage;
-			const isSameModel =
-				assistantMsg.provider === model.provider &&
-				assistantMsg.api === model.api &&
-				assistantMsg.model === model.id;
+			const isSameProviderAndApi = assistantMsg.provider === model.provider && assistantMsg.api === model.api;
+			const isSameModel = isSameProviderAndApi && assistantMsg.model === model.id;
 
 			const transformedContent = assistantMsg.content.flatMap((block) => {
+				if (block.type === "webSearch") {
+					if (!isSameProviderAndApi) return [];
+					return block;
+				}
+
 				if (block.type === "thinking") {
 					// Thinking from another model is dropped. Signatures and encrypted reasoning are
 					// only valid for the model that produced them, and sending readable thinking as
