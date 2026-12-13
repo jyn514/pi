@@ -3,9 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getModel } from "@earendil-works/pi-ai/compat";
-import { Type } from "typebox";
+import { type TObject, Type } from "typebox";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import type { ToolDefinition } from "../src/core/extensions/types.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
@@ -36,6 +37,7 @@ class FakeSocket extends EventTarget {
 	readonly sent: unknown[] = [];
 	readonly url: string;
 	readonly headers: Headers;
+	onSend?: () => void;
 	readyState = 0;
 
 	constructor(url: string, init: { headers: Headers }) {
@@ -51,12 +53,13 @@ class FakeSocket extends EventTarget {
 	}
 
 	send(text: string) {
+		this.onSend?.();
 		this.sent.push(JSON.parse(text));
 	}
 
-	close() {
+	close(code = 1000) {
 		this.readyState = 3;
-		this.dispatchEvent(new Event("close"));
+		this.dispatchEvent(new CloseEvent("close", { code }));
 	}
 
 	receive(frame: object) {
@@ -315,4 +318,299 @@ describe("AgentSession with public OpenAI Responses live steering", () => {
 			}
 		},
 	);
+
+	it.each([
+		["keeps the recorded correction across another drop", "repeat-drop"],
+		["retries without rerunning the committed tool", "committed-tool"],
+		["retries with the terminal parent preserved", "terminal-parent"],
+		["keeps committed tool results after the staged request drops", "staged-results"],
+		["does not retry when retries are disabled", "disabled"],
+		["leaves the correction recoverable when backoff is cancelled", "cancelled"],
+		["honors a tool's explicit end of turn", "finish-turn"],
+		["ends the retry if the correction cannot be saved", "write-error"],
+	] as const)("%s after a 1006", async (_label, scenario) => {
+		const shouldRetry = !["disabled", "cancelled", "finish-turn", "write-error"].includes(scenario);
+		const committedTool = scenario === "committed-tool";
+		const terminalParent = scenario === "terminal-parent";
+		const stagedResults = scenario === "staged-results";
+		const finishTurn = scenario === "finish-turn";
+		const maxRetries = scenario === "repeat-drop" ? 2 : 1;
+		vi.stubGlobal("WebSocket", FakeSocket);
+		vi.stubEnv("no_proxy", "api.openai.com");
+		const fetch = vi.fn<typeof globalThis.fetch>(async () => {
+			throw new Error("Unexpected HTTP request");
+		});
+		vi.stubGlobal("fetch", fetch);
+		const cwd = mkdtempSync(join(tmpdir(), "pi-live-steering-drop-"));
+		onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));
+		const manager = SessionManager.create(cwd, cwd);
+		const auth = AuthStorage.inMemory();
+		await auth.modify("openai", async () => ({ type: "api_key", key: apiKey }));
+		const registry = await createInMemoryModelRegistry(auth);
+		const settingsManager = SettingsManager.inMemory({
+			transport: "sse",
+			cacheWarming: "off",
+			retry: { enabled: scenario !== "disabled", maxRetries, baseDelayMs: 1 },
+		});
+		const agentDir = join(cwd, "agent");
+		const resourceLoader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			additionalExtensionPaths: [examplePath],
+		});
+		await resourceLoader.reload();
+		const model = getModel("openai", "gpt-6.2-sol");
+		if (!model) throw new Error("Missing built-in model gpt-6.2-sol");
+		const execute = vi.fn<ToolDefinition<TObject, object>["execute"]>(async (_id, _params, _signal, _update, ctx) => {
+			if (finishTurn) {
+				FakeSocket.instances[0].close(1006);
+				ctx.finishTurn("No more work");
+			}
+			return { content: [{ type: "text", text: resultText }], details: {} };
+		});
+		const { session, extensionsResult } = await createAgentSession({
+			cwd,
+			agentDir,
+			model,
+			sessionManager: manager,
+			settingsManager,
+			modelRuntime: getModelRuntime(registry),
+			resourceLoader,
+			tools: [call.name],
+			customTools: [
+				{ name: call.name, label: "Lookup", description: "Look up status", parameters: Type.Object({}), execute },
+			],
+		});
+		onTestFinished(() => session.dispose());
+		expect(extensionsResult.errors).toEqual([]);
+		await session.bindExtensions({ mode: "tui", uiContext: createTestUiContext(), onError: vi.fn() });
+		const diskUsers = () =>
+			persistedMessages(manager)
+				.filter((message) => message.role === "user")
+				.map(getMessageText);
+		const textDelta = vi.fn();
+		const partialTool = vi.fn();
+		const retryStarts: { attempt: number; maxAttempts: number; users: string[] }[] = [];
+		const retryEnd = vi.fn();
+		session.subscribe((event) => {
+			if (event.type === "auto_retry_end") retryEnd(event);
+			if (event.type === "auto_retry_start") {
+				retryStarts.push({ attempt: event.attempt, maxAttempts: event.maxAttempts, users: diskUsers() });
+				if (scenario === "cancelled") session.abortRetry();
+			}
+			if (event.type === "message_update") {
+				if (event.assistantMessageEvent.type === "text_delta") textDelta(event.assistantMessageEvent.delta);
+				if (event.assistantMessageEvent.type === "toolcall_delta") partialTool(event.assistantMessageEvent.delta);
+			}
+		});
+		const run = session.prompt(prompt);
+		const stoppedBefore = (operation: string) =>
+			run.then(() => {
+				throw new Error(`Session stopped before ${operation}: ${session.agent.state.errorMessage}`);
+			});
+		const waitForSocket = (index: number) =>
+			Promise.race([
+				stoppedBefore(`opening WebSocket ${index + 1}`),
+				vi.waitFor(() => {
+					const socket = FakeSocket.instances[index];
+					expect(socket).toBeDefined();
+					return socket;
+				}),
+			]);
+		try {
+			const initialSocket = await waitForSocket(0);
+			initialSocket.open();
+			await vi.waitFor(() => expect(initialSocket.sent).toHaveLength(1));
+			expect(initialSocket.sent[0]).toMatchObject({ type: "response.create" });
+			let socket = initialSocket;
+			if (committedTool) {
+				initialSocket.receive({ type: "response.created", response: { id: "resp_tool" } });
+				initialSocket.receive({ type: "response.output_item.done", output_index: 0, item: call });
+				initialSocket.receive({ type: "response.completed", response: { id: "resp_tool", status: "completed" } });
+				socket = await waitForSocket(1);
+				socket.open();
+				await vi.waitFor(() => expect(socket.sent).toHaveLength(1));
+				expect(socket.sent[0]).toMatchObject({
+					type: "response.create",
+					input: expect.arrayContaining([resultInput]),
+				});
+				expect(execute).toHaveBeenCalledOnce();
+			}
+			socket.receive({ type: "response.created", response: { id: "resp_dropped" } });
+			socket.receive({ type: "response.output_item.added", output_index: 0, item: assistantItem("msg_dropped") });
+			socket.receive({
+				type: "response.output_text.delta",
+				output_index: 0,
+				content_index: 0,
+				delta: "Partial reply",
+			});
+			await vi.waitFor(() => expect(textDelta).toHaveBeenCalledWith("Partial reply"));
+			const correctionInput = { role: "user", content: [{ type: "input_text", text: correction }] };
+			await session.prompt(correction, { streamingBehavior: "steer" });
+			await vi.waitFor(() => expect(socket.sent).toHaveLength(2));
+			expect(socket.sent[1]).toEqual({
+				type: "response.steer",
+				previous_response_id: "resp_dropped",
+				input: [{ type: "message", ...correctionInput }],
+			});
+			if (committedTool || terminalParent || stagedResults || finishTurn) {
+				socket.receive({
+					type: "response.steer.accepted",
+					steer: { id: "steer_dropped", previous_response_id: "resp_dropped" },
+				});
+			}
+			expect(diskUsers()).toEqual([prompt]);
+			const finishedParent = assistantItem("msg_dropped", "Parent plan");
+			if (finishTurn || stagedResults) {
+				if (stagedResults) {
+					socket.receive({
+						type: "response.steer.pending",
+						steer: { id: "steer_dropped", previous_response_id: "resp_dropped" },
+						reason: "waiting_for_required_input",
+						required_input: [{ type: "function_call_output", call_id: call.call_id }],
+					});
+					socket.receive({ type: "response.output_item.done", output_index: 0, item: finishedParent });
+				}
+				socket.receive({ type: "response.output_item.done", output_index: 1, item: call });
+				socket.receive({
+					type: "response.incomplete",
+					response: { id: "resp_dropped", status: "incomplete", incomplete_details: { reason: "steered" } },
+				});
+				if (stagedResults) {
+					await vi.waitFor(() =>
+						expect(socket.sent[2]).toMatchObject({
+							type: "response.create",
+							previous_response_id: "resp_dropped",
+							input: [resultInput],
+						}),
+					);
+				}
+			} else if (terminalParent) {
+				socket.receive({ type: "response.output_item.done", output_index: 0, item: finishedParent });
+				socket.receive({
+					type: "response.incomplete",
+					response: { id: "resp_dropped", status: "incomplete", incomplete_details: { reason: "steered" } },
+				});
+				await vi.waitFor(() => {
+					const parent = persistedMessages(manager).at(-1);
+					expect(parent).toMatchObject({ role: "assistant", stopReason: "stop" });
+					expect(parent && getMessageText(parent)).toBe("Parent plan");
+				});
+			} else {
+				socket.receive({
+					type: "response.output_item.added",
+					output_index: 1,
+					item: { ...call, id: "fc_partial", call_id: "call_partial", arguments: "", status: "in_progress" },
+				});
+				socket.receive({
+					type: "response.function_call_arguments.delta",
+					output_index: 1,
+					delta: '{"unfinished":',
+				});
+				await vi.waitFor(() => expect(partialTool).toHaveBeenCalledWith('{"unfinished":'));
+			}
+			if (scenario === "write-error") {
+				const appendMessage = manager.appendMessage.bind(manager);
+				vi.spyOn(manager, "appendMessage").mockImplementation((message) => {
+					if (message.role === "user" && getMessageText(message) === correction) {
+						throw new Error("Correction write failed");
+					}
+					return appendMessage(message);
+				});
+			}
+			if (!finishTurn) socket.close(1006);
+
+			if (shouldRetry) {
+				for (let attempt = 1; attempt <= maxRetries; attempt++) {
+					const retrySocket = await waitForSocket(Number(committedTool) + attempt);
+					const usersAtSend: string[][] = [];
+					retrySocket.onSend = () => usersAtSend.push(diskUsers());
+					retrySocket.open();
+					await vi.waitFor(() => expect(retrySocket.sent).toHaveLength(1));
+					expect(usersAtSend).toEqual([[prompt, correction]]);
+					const request = retrySocket.sent[0] as { input: { role?: string; type?: string }[] };
+					expect(request).toMatchObject({ type: "response.create", input: expect.any(Array) });
+					expect(request).not.toHaveProperty("previous_response_id");
+					const transcript = request.input.filter(
+						({ role, type }) => role !== "developer" && type !== "configuration_update",
+					);
+					expect(transcript).toMatchObject([
+						{ role: "user", content: [{ type: "input_text", text: prompt }] },
+						...(terminalParent || stagedResults ? [finishedParent] : []),
+						...(committedTool || stagedResults
+							? [{ type: "function_call", call_id: call.call_id, name: call.name }, resultInput]
+							: []),
+						correctionInput,
+					]);
+					expect(retryStarts).toHaveLength(attempt);
+					expect(retryStarts.at(-1)).toEqual({
+						attempt,
+						maxAttempts: maxRetries,
+						users: attempt === 1 ? [prompt] : [prompt, correction],
+					});
+					const id = `resp_retry_${attempt}`;
+					retrySocket.receive({ type: "response.created", response: { id } });
+					if (attempt < maxRetries) {
+						retrySocket.close(1006);
+					} else {
+						retrySocket.receive({
+							type: "response.output_item.done",
+							output_index: 0,
+							item: assistantItem("msg_retried", "Brief plan"),
+						});
+						retrySocket.receive({ type: "response.completed", response: { id, status: "completed" } });
+					}
+				}
+				await run;
+				const final = persistedMessages(manager).at(-1);
+				expect(final).toMatchObject({ role: "assistant", stopReason: "stop" });
+				expect(final && getMessageText(final)).toBe("Brief plan");
+				expect(diskUsers()).toEqual([prompt, correction]);
+				for (const retrySocket of FakeSocket.instances.slice(1 + Number(committedTool))) {
+					expect(retrySocket.sent).toHaveLength(1);
+				}
+			} else {
+				if (scenario === "write-error") {
+					await expect(run).rejects.toThrow("Correction write failed");
+					expect(retryStarts).toHaveLength(1);
+					expect(retryEnd).toHaveBeenCalledExactlyOnceWith({
+						type: "auto_retry_end",
+						success: false,
+						attempt: 1,
+						finalError: "Correction write failed",
+					});
+				} else if (scenario === "cancelled") {
+					await run;
+					expect(retryStarts).toHaveLength(1);
+					expect(retryEnd).toHaveBeenCalledExactlyOnceWith({
+						type: "auto_retry_end",
+						success: false,
+						attempt: 1,
+						finalError: "Retry cancelled",
+					});
+				} else {
+					await run;
+					expect(retryStarts).toEqual([]);
+					if (finishTurn) {
+						expect(persistedMessages(manager).map(getMessageText)).toContain("No more work");
+					} else {
+						expect(session.agent.state.errorMessage).toContain("close code 1006");
+					}
+				}
+				expect(diskUsers()).toEqual([prompt]);
+				expect(session.getLatestSteeringRecovery()).toMatchObject({ text: correction, disposition: "unknown" });
+			}
+			expect(session.pendingMessageCount).toBe(0);
+			expect(socket.sent).toHaveLength(stagedResults ? 3 : 2);
+			expect(FakeSocket.instances).toHaveLength(1 + Number(committedTool) + (shouldRetry ? maxRetries : 0));
+			expect(execute).toHaveBeenCalledTimes(committedTool || stagedResults || finishTurn ? 1 : 0);
+			expect(fetch).not.toHaveBeenCalled();
+		} finally {
+			for (const socket of FakeSocket.instances) socket.close();
+			await session.abort();
+			await Promise.allSettled([run]);
+		}
+	});
 });

@@ -325,7 +325,19 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 					// Cancellation may race with successor creation. Fence the socket but keep the
 					// confirmed handoff so the Agent can record the correction on its stop path.
 					lane.close();
-					lane.finish(turn, steering);
+					const handoff = lane.finish(turn, steering);
+					// Once response.created arrived, a plain disconnect can restart from the
+					// transcript. A correction still owned by the lane must settle first.
+					if (
+						handoff === "settled" &&
+						turn.id &&
+						turn.failure === error &&
+						error instanceof OpenAIResponsesSocketError &&
+						error.closeCode === 1006 &&
+						!options?.signal?.aborted
+					) {
+						delete output.retryDisposition;
+					}
 					throw error;
 				}
 			} else {

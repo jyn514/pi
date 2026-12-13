@@ -656,19 +656,59 @@ describe("public OpenAI Responses WebSocket", () => {
 		},
 	);
 
-	it("reports the close code after a socket error without resending the correction", async () => {
-		const { original, liveSteering, socket } = await beginSteer();
-		socket.dispatchEvent(Object.assign(new Event("error"), { error: new Error("Transport reset") }));
-		socket.readyState = 3;
-		socket.dispatchEvent(new CloseEvent("close", { code: 1006 }));
-		await expect(original.result()).resolves.toMatchObject({
-			stopReason: "error",
-			errorMessage: "OpenAI WebSocket disconnected (close code 1006): no close frame received; Transport reset",
-			retryDisposition: "no-replay",
-		});
-		expect(liveSteering.uncertain).toHaveBeenCalledOnce();
-		expect(forbiddenFetch).not.toHaveBeenCalled();
-	});
+	it.each(["unsent", "rejected"] as const)(
+		"leaves a mid-response 1006 retryable when the correction is %s",
+		async (disposition) => {
+			const liveSteering = steering();
+			const result = streamSimple(
+				model,
+				normalizeContext({ messages: [prompt], tools: [tool] }),
+				options({ liveSteering, maxRetries: 3 }),
+			);
+			const socket = await openSocket();
+			socket.created("resp_dropped");
+			await vi.waitFor(() => expect(liveSteering.reserve).toHaveBeenCalledOnce());
+			if (disposition === "rejected") {
+				liveSteering.admit();
+				await vi.waitFor(() => expect(socket.sent[1]).toMatchObject({ type: "response.steer" }));
+				socket.accepted("resp_dropped");
+				socket.failed("resp_dropped", "steer_one");
+				expect(liveSteering.reject).toHaveBeenCalledOnce();
+			}
+			socket.receive({ type: "response.output_item.done", output_index: 0, item: toolCall });
+			socket.readyState = 3;
+			socket.dispatchEvent(new CloseEvent("close", { code: 1006 }));
+
+			const failed = await result.result();
+			expect(failed).toMatchObject({
+				stopReason: "error",
+				responseId: "resp_dropped",
+				errorMessage: "OpenAI WebSocket disconnected (close code 1006): no close frame received",
+			});
+			expect(failed.retryDisposition).toBeUndefined();
+			expect(liveSteering.uncertain).not.toHaveBeenCalled();
+			expect(FakeSocket.instances).toHaveLength(1);
+			expect(forbiddenFetch).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each(["unacknowledged", "acknowledged"] as const)(
+		"reports the close code after a socket error without resending an %s correction",
+		async (acknowledgement) => {
+			const { original, liveSteering, socket } = await beginSteer();
+			if (acknowledgement === "acknowledged") socket.accepted();
+			socket.dispatchEvent(Object.assign(new Event("error"), { error: new Error("Transport reset") }));
+			socket.readyState = 3;
+			socket.dispatchEvent(new CloseEvent("close", { code: 1006 }));
+			await expect(original.result()).resolves.toMatchObject({
+				stopReason: "error",
+				errorMessage: "OpenAI WebSocket disconnected (close code 1006): no close frame received; Transport reset",
+				retryDisposition: "no-replay",
+			});
+			expect(liveSteering.uncertain).toHaveBeenCalledOnce();
+			expect(forbiddenFetch).not.toHaveBeenCalled();
+		},
+	);
 
 	it("reports a server close reason without persisting the bearer credential or terminal controls", async () => {
 		const { original, liveSteering, socket } = await beginSteer();
@@ -831,7 +871,8 @@ describe("public OpenAI Responses WebSocket", () => {
 			options({ maxRetries: 3 }),
 		);
 		const socket = await openSocket();
-		socket.close();
+		socket.readyState = 3;
+		socket.dispatchEvent(new CloseEvent("close", { code: 1006 }));
 		await expect(source.result()).resolves.toMatchObject({ stopReason: "error", retryDisposition: "no-replay" });
 		expect(FakeSocket.instances).toHaveLength(1);
 		expect(forbiddenFetch).not.toHaveBeenCalled();

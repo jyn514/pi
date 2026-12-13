@@ -4,6 +4,7 @@ import {
 	getCurrentSystemMessage,
 	getCurrentSystemPrompt,
 	type ImageContent,
+	type LiveSteeringRetry,
 	type Message,
 	type Model,
 	type SimpleStreamOptions,
@@ -234,6 +235,8 @@ type ActiveRun = {
 	resolve: () => void;
 	abortController: AbortController;
 	quarantinedSteering: boolean;
+	steeringRetry?: { id: string; failure: LiveSteeringRetry };
+	explicitlyEnded?: true;
 	steeringFallbacks?: string[];
 };
 
@@ -457,6 +460,17 @@ export class Agent {
 			...input,
 			message: cloneUserMessage(input.message),
 		}));
+	}
+
+	/** During agent_end, return the correction the caller may commit before retrying this run. */
+	getSteeringRetryInput(): { input: QuarantinedInput; failure: LiveSteeringRetry } | undefined {
+		const run = this.activeRun;
+		const retry = run?.steeringRetry;
+		if (!retry || (retry.failure.kind === "interrupted-handoff" && run.explicitlyEnded)) return undefined;
+		const input = this.quarantinedInputs.get(retry.id);
+		return input
+			? { failure: retry.failure, input: { ...input, message: cloneUserMessage(input.message) } }
+			: undefined;
 	}
 
 	/** Retire an occurrence after a durable recovery write or an explicit discard. */
@@ -714,9 +728,10 @@ export class Agent {
 				input.state = "queued";
 				this.onSteeringQueueChanged?.();
 			},
-			uncertain: () => {
+			uncertain: (failure) => {
 				if (closed || state !== "reserved") return;
 				state = "uncertain";
+				if (failure) run.steeringRetry = { id: input.id, failure };
 				quarantine("unknown");
 			},
 			confirm: () => {
@@ -783,6 +798,7 @@ export class Agent {
 
 	private createLoopConfig(options: { skipInitialSteeringPoll?: boolean } = {}): AgentLoopConfig {
 		let skipInitialSteeringPoll = options.skipInitialSteeringPoll === true;
+		const finishTurn = this.finishTurn;
 		return {
 			model: this._state.model,
 			reasoning: this._state.thinkingLevel === "off" ? undefined : this._state.thinkingLevel,
@@ -797,7 +813,13 @@ export class Agent {
 			toolExecution: this.toolExecution,
 			beforeToolCall: this.beforeToolCall,
 			afterToolCall: this.afterToolCall,
-			finishTurn: this.finishTurn,
+			finishTurn: finishTurn
+				? async (turn, signal) => {
+						const decision = await finishTurn(turn, signal);
+						if (decision?.action === "end" && this.activeRun) this.activeRun.explicitlyEnded = true;
+						return decision ?? undefined;
+					}
+				: undefined,
 			prepareRequest: this.prepareRequest,
 			prepareNextTurn:
 				this.prepareNextTurnWithContext || this.prepareNextTurn

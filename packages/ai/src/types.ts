@@ -231,11 +231,17 @@ export interface ProviderRequestOptions<TModel = Model<Api>> {
 	maxRetryDelayMs?: number;
 }
 
+/** A transport loss allows a fresh request after the caller records the correction. */
+export interface LiveSteeringRetry {
+	kind: "interrupted-response" | "interrupted-handoff";
+	errorMessage: string;
+}
+
 /** The exact queued occurrence borrowed by a provider for one response. */
 export interface LiveSteeringReservation {
 	message: UserMessage;
 	reject(): void;
-	uncertain(): void;
+	uncertain(retry?: LiveSteeringRetry): void;
 	confirm(): void;
 }
 

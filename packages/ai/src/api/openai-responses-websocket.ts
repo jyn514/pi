@@ -5,7 +5,13 @@ import type {
 	ResponsesClientEvent,
 	ResponsesServerEvent,
 } from "openai/resources/responses/responses.js";
-import type { LiveSteeringContinuation, LiveSteeringRequest, LiveSteeringReservation, ProviderEnv } from "../types.ts";
+import type {
+	LiveSteeringContinuation,
+	LiveSteeringRequest,
+	LiveSteeringReservation,
+	LiveSteeringRetry,
+	ProviderEnv,
+} from "../types.ts";
 import { EventStream } from "../utils/event-stream.ts";
 import { resolveHttpProxyUrlForTarget } from "../utils/node-http-proxy.ts";
 import { interruptedFunctionCallIds } from "./openai-responses-shared.ts";
@@ -42,10 +48,12 @@ const SAFE_INITIAL_WS_REJECTIONS = new Set([
 
 export class OpenAIResponsesSocketError extends Error {
 	readonly fallbackReason?: string;
+	readonly closeCode?: number;
 
-	constructor(message: string, fallbackReason?: string) {
+	constructor(message: string, fallbackReason?: string, closeCode?: number) {
 		super(message);
 		this.fallbackReason = fallbackReason;
+		this.closeCode = closeCode;
 	}
 }
 
@@ -399,11 +407,21 @@ class OpenAIResponsesLane {
 		this.#signal?.removeEventListener("abort", this.#onAbort);
 		this.#signal = undefined;
 		const submission = this.#submission;
+		const turn = this.#turn;
 		if (submission?.disposition === "waiting") {
-			this.#settle(submission, submission.required !== undefined && !submission.create ? "rejected" : "uncertain");
+			const disposition = submission.required !== undefined && !submission.create ? "rejected" : "uncertain";
+			// If we lost the socket after the parent finished, its response and any
+			// committed tool results still belong in the fresh request.
+			const retry: LiveSteeringRetry | undefined =
+				error instanceof OpenAIResponsesSocketError && error.closeCode === 1006
+					? {
+							kind: turn.terminal ? "interrupted-handoff" : "interrupted-response",
+							errorMessage: error.message,
+						}
+					: undefined;
+			this.#settle(submission, disposition, retry);
 		}
 		this.#opened.reject(error);
-		const turn = this.#turn;
 		if (!turn.terminal) {
 			turn.failure = error;
 			turn.started.resolve(false);
@@ -429,7 +447,7 @@ class OpenAIResponsesLane {
 		const code = Number.isInteger(event.code) ? ` (close code ${event.code})` : "";
 		const detail = this.#safeSocketDetail(event.reason ?? "") || this.#socketErrorDetail;
 		const reason = event.code === 1006 ? ": no close frame received" : "";
-		this.close(this.#connectionError(`${phase}${code}${reason}${detail ? `; ${detail}` : ""}`));
+		this.close(this.#connectionError(`${phase}${code}${reason}${detail ? `; ${detail}` : ""}`, event.code));
 	};
 	#onError = (event: Event) => {
 		// Runtimes can provide a plain Event instead of an ErrorEvent.
@@ -457,8 +475,8 @@ class OpenAIResponsesLane {
 			.slice(0, 256);
 	}
 
-	#connectionError(message: string): OpenAIResponsesSocketError {
-		return new OpenAIResponsesSocketError(message, this.#upgraded ? undefined : message);
+	#connectionError(message: string, closeCode?: number): OpenAIResponsesSocketError {
+		return new OpenAIResponsesSocketError(message, this.#upgraded ? undefined : message, closeCode);
 	}
 
 	#scheduleTimeout(ms: number, message: string): void {
@@ -642,13 +660,17 @@ class OpenAIResponsesLane {
 			.catch(() => this.close(new Error("Unable to reserve OpenAI live steering input")));
 	}
 
-	#settle(submission: SteerSubmission, disposition: "confirmed" | "rejected" | "uncertain"): void {
+	#settle(
+		submission: SteerSubmission,
+		disposition: "confirmed" | "rejected" | "uncertain",
+		retry?: LiveSteeringRetry,
+	): void {
 		clearTimeout(this.#steeringTimer);
 		submission.disposition = disposition;
 		submission.ready.resolve(disposition === "confirmed");
 		if (disposition === "confirmed") submission.reservation.confirm();
 		else if (disposition === "rejected") submission.reservation.reject();
-		else submission.reservation.uncertain();
+		else submission.reservation.uncertain(retry);
 	}
 
 	#enqueue(turn: ResponseTurn, frame: ResponsesServerEvent, chars: number): void {

@@ -2283,7 +2283,9 @@ Already emitted text and work already started are unchanged.
 If Pi cannot attempt live delivery, or OpenAI definitively rejects the correction, Enter still queues it at the ordinary turn boundary.
 The extension reports why an attempted live path falls back.
 Alt+Enter still queues a follow-up.
-If Pi cannot establish delivery, it stops automatic work instead of resending the correction.
+If the WebSocket drops without a close frame (code `1006`) and Pi retries, it saves the correction as a regular user message and starts a fresh response with that message on a new connection.
+Pi leaves completed responses and tool results in the conversation; it does not rerun those tools.
+If no retry starts or delivery is uncertain for another reason, Pi stops automatic work and leaves the correction available for manual recovery.
 In the terminal, press Alt+Up with no queued messages and choose **Copy correction to editor**. This recovers the latest correction on the active branch without sending it or replacing your draft.
 In RPC, `/recover-steering` opens the correction in a separate editor.
 

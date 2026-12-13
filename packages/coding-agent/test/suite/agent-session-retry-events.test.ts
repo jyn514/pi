@@ -2,7 +2,7 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createHarness, type Harness } from "./harness.ts";
+import { createHarness, getAssistantTexts, getMessageText, type Harness } from "./harness.ts";
 
 function normalizeEventOrder(events: Harness["events"]): string[] {
 	const normalized: string[] = [];
@@ -50,6 +50,30 @@ describe("AgentSession retry and event characterization", () => {
 		expect(harness.eventsOfType("agent_end").map((event) => event.willRetry)).toEqual([true, false]);
 		expect(harness.faux.state.callCount).toBe(2);
 		expect(harness.session.isRetrying).toBe(false);
+	});
+
+	it("retries an ordinary OpenAI WebSocket disconnect without replaying the partial answer", async () => {
+		const harness = await createHarness({ settings: { retry: { enabled: true, maxRetries: 2, baseDelayMs: 3 } } });
+		harnesses.push(harness);
+		const errorMessage = "OpenAI WebSocket disconnected (close code 1006): no close frame received";
+		const dropped = fauxAssistantMessage("partial answer", { stopReason: "error", errorMessage });
+		const requests: string[][] = [];
+		harness.setResponses(
+			[dropped, dropped, fauxAssistantMessage("recovered")].map((response) => (context) => {
+				requests.push(context.messages.filter(({ role }) => role !== "system").map(getMessageText));
+				return response;
+			}),
+		);
+
+		await harness.session.prompt("test");
+
+		expect(harness.eventsOfType("auto_retry_start")).toMatchObject([
+			{ attempt: 1, maxAttempts: 2, delayMs: 3, errorMessage },
+			{ attempt: 2, maxAttempts: 2, delayMs: 6, errorMessage },
+		]);
+		expect(harness.eventsOfType("auto_retry_end")).toMatchObject([{ success: true, attempt: 2 }]);
+		expect(requests).toEqual([["test"], ["test"], ["test"]]);
+		expect(getAssistantTexts(harness)).toEqual(["recovered"]);
 	});
 
 	it("retries multiple transient failures and succeeds on the final attempt", async () => {

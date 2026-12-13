@@ -128,6 +128,7 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	// WebSocket transports can report close/error text instead of HTTP/fetch text.
 	"websocket.?closed",
 	"websocket.?error",
+	"\\bOpenAI WebSocket disconnected \\(close code 1006\\): no close frame received",
 	// Codex 60-minute WebSocket lifetime limit, as code `websocket_connection_limit_reached` or as
 	// text "Responses websocket connection limit reached". A retry opens a fresh connection (#12124).
 	"websocket.?connection.?limit.?reached",
