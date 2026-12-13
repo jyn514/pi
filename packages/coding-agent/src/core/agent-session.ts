@@ -228,17 +228,15 @@ export type PauseState = "unpaused" | "pausing" | "paused";
 
 export type AgentSessionEvent =
 	| WithParentToolCallId<Exclude<AgentEvent, { type: "agent_end" }>>
-	| {
-			type: "agent_end";
-			messages: AgentMessage[];
-			willRetry: boolean;
-	  }
+	| (Extract<AgentEvent, { type: "agent_end" }> & { willRetry: boolean })
 	| { type: "agent_settled"; aborted: boolean }
 	| { type: "pause_state_changed"; state: PauseState }
 	| {
 			type: "queue_update";
 			steering: readonly string[];
 			followUp: readonly string[];
+			/** Display only; this correction cannot be restored from the queue. */
+			steeringInFlight?: string;
 	  }
 	| { type: "compaction_start"; reason: "manual" | "threshold" | "overflow" }
 	| { type: "entry_appended"; entry: SessionEntry }
@@ -372,6 +370,14 @@ export type SessionInput =
 
 export type InputAdmissionResult = { disposition: PromptDisposition } | { disposition: "rejected"; error: string };
 
+export const STEERING_RECOVERY_ENTRY = "live-steering-recovery";
+
+export interface SteeringRecovery {
+	id: string;
+	text: string;
+	disposition: "unknown" | "confirmed";
+}
+
 export interface SessionHandoff {
 	requestId: string;
 	sessionId: string;
@@ -502,6 +508,7 @@ export class AgentSession {
 	private _isAgentRunActive = false;
 	private _promptPreflightCount = 0;
 	private _agentRunAbortRequested = false;
+	private _stopAutomaticWork = false;
 	private _idleWaitPromise: Promise<void> | undefined;
 	private _resolveIdleWait: (() => void) | undefined;
 	private _pendingReload: (() => Promise<void>) | undefined;
@@ -511,10 +518,8 @@ export class AgentSession {
 	private _resolvePauseWait: (() => void) | undefined;
 	private _pauseCancellationGeneration = 0;
 
-	/** Tracks pending steering messages for UI display. Removed when delivered. */
-	private _steeringMessages: string[] = [];
-	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
-	private _followUpMessages: string[] = [];
+	/** IDs included in the last queue notification, not a second copy of the pending inputs. */
+	private _displayedInputIds = new Set<string>();
 	/** Queued user messages whose images are normalized when they are delivered. */
 	private _queuedMessagesWithImages = new WeakSet<AgentMessage>();
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
@@ -658,6 +663,7 @@ export class AgentSession {
 			includeAllExtensionTools: true,
 		});
 		if (this._usesDefaultTools) this._restoreToolsFromTranscript(this._defaultToolModifiers);
+		this.agent.onSteeringQueueChanged = () => this._emitQueueUpdate();
 	}
 
 	get modelRuntime(): ModelRuntime {
@@ -953,15 +959,131 @@ export class AgentSession {
 		return { ...context, messages: this.sessionManager.buildSessionProjection().messages };
 	}
 
+	private _canStageSteeringRequest(projection: SessionProjection, signal?: AbortSignal): boolean {
+		const model = this.model;
+		return (
+			!signal?.aborted &&
+			!this._admissionsFenced &&
+			this._pauseState === "unpaused" &&
+			!this._pendingReload &&
+			!this._reloadPromise &&
+			!this.isCompacting &&
+			this._pendingCustomMessages.length === 0 &&
+			model !== undefined &&
+			!isVirtualModel(model) &&
+			!this._exceedsCompactionThreshold(model, projection)
+		);
+	}
+
+	private _steeringPreparationState(messages: AgentMessage[]) {
+		return {
+			messages: structuredClone(messages),
+			model: structuredClone(this.agent.state.model),
+			thinkingLevel: this.thinkingLevel,
+			tools: this.agent.state.tools.map((tool) => ({
+				declaration: structuredClone(toToolDeclaration(tool)),
+				execute: tool.execute,
+			})),
+			hiddenDeclarations: new Set(this._hiddenDeclarations),
+			promptOptions: structuredClone(this._runSystemPromptOptions ?? this._baseSystemPromptOptions),
+			settings: this.settingsManager.getSettings(),
+			requestOptions: structuredClone({
+				transport: this.agent.transport,
+				thinkingBudgets: this.agent.thinkingBudgets,
+				maxRetryDelayMs: this.agent.maxRetryDelayMs,
+				identity: this.agent.identity,
+			}),
+			runner: this._extensionRunner,
+			flags: this._extensionRunner.getFlagValues(),
+			handlers: this._resourceLoader
+				.getExtensions()
+				.extensions.map(({ handlers }) =>
+					["context", "context_with_system", "before_provider_headers", "before_provider_request"].map((event) =>
+						handlers.get(event)?.slice(),
+					),
+				),
+			agentHooks: [
+				this.agent.prepareNextTurnWithContext,
+				this.agent.prepareRequest,
+				this.agent.transformContext,
+				this.agent.convertToLlm,
+				this.agent.onPayload,
+				this.agent.onResponse,
+				this.agent.onProviderStreamEvent,
+				this.agent.getApiKey,
+				this.agent.streamFunction,
+			],
+		};
+	}
+
 	private _installAgentRequestProjection(): void {
 		const previousPrepareRequest = this.agent.prepareRequest;
 		this.agent.prepareRequest = async (request, signal) => {
+			const staged = request.stagedSteering;
+			if (staged) {
+				const projection = this.sessionManager.buildSessionProjection();
+				const messages = [...projection.messages, staged];
+				if (!this._canStageSteeringRequest({ ...projection, messages }, signal)) {
+					return { declineStagedSteering: true };
+				}
+				const context = { ...request.context, messages, tools: this.agent.state.tools.slice() };
+				const model = this.agent.state.model;
+				const thinkingLevel = this.thinkingLevel;
+				const snapshot = this._steeringPreparationState(messages);
+				const branchBeforeAppend = this.sessionManager.getBranch().map(({ id }) => id);
+				const matchesPreview = (projection: SessionProjection, branch: string[]) =>
+					isDeepStrictEqual(branchBeforeAppend, branch) &&
+					this._canStageSteeringRequest(projection, signal) &&
+					this._extensionRunner === snapshot.runner &&
+					isDeepStrictEqual(snapshot, this._steeringPreparationState(projection.messages));
+				const previous = await previousPrepareRequest?.({ ...request, context, model, thinkingLevel }, signal);
+				if (previous?.model && isVirtualModel(previous.model)) return { declineStagedSteering: true };
+				let readUnstagedSession = false;
+				return {
+					context,
+					model,
+					thinkingLevel,
+					...previous,
+					withStagedSteeringPreview: (run) =>
+						snapshot.runner.withStagedSteeringPreview(
+							() => {
+								readUnstagedSession = true;
+							},
+							() => previous?.withStagedSteeringPreview?.(run) ?? run(),
+						),
+					canSendStagedSteering: async () => {
+						if ((await previous?.canSendStagedSteering?.()) === false || readUnstagedSession) return false;
+						const current = this.sessionManager.buildSessionProjection();
+						// Payload hooks can request reload or change tools after request preparation.
+						return matchesPreview(
+							{ ...current, messages: [...current.messages, staged] },
+							this.sessionManager.getBranch().map(({ id }) => id),
+						);
+					},
+					validateStagedSteering: async () => {
+						if ((await previous?.validateStagedSteering?.()) === false) return false;
+						const finalized = this.sessionManager.buildSessionProjection();
+						const recordedCorrection = finalized.messages.at(-1);
+						const correctionEntryId = recordedCorrection && this._entryIdsByMessage.get(recordedCorrection);
+						const finalizedBranch = this.sessionManager.getBranch().map(({ id }) => id);
+						// Message hooks run only on real append and may publish changes visible to request hooks.
+						return (
+							correctionEntryId !== undefined &&
+							finalizedBranch.at(-1) === correctionEntryId &&
+							matchesPreview(finalized, finalizedBranch.slice(0, -1))
+						);
+					},
+				};
+			}
+
 			const failed = this._failedResponse;
 			this._failedResponse = undefined;
+			let fenceLiveSteering = false;
 			const prepare = async () => {
 				// Also covers first requests of retries/continuations, and reloads queued
 				// during virtual-model compaction below (after prepareNextTurn).
 				if (await this._drainPendingReload()) {
+					fenceLiveSteering = true;
 					const messages = this.sessionManager.buildSessionProjection().messages;
 					const update = this._preparePromptAndToolLoadout(
 						this._runSystemPromptOptions ?? this._baseSystemPromptOptions,
@@ -1006,7 +1128,15 @@ export class AgentSession {
 			}
 			const model = previous?.model ?? this.agent.state.model;
 			const thinkingLevel = previous?.thinkingLevel ?? this.agent.state.thinkingLevel;
-			if (!isVirtualModel(model)) return { ...previous, context, model, thinkingLevel };
+			if (!isVirtualModel(model)) {
+				return {
+					...previous,
+					context,
+					model,
+					thinkingLevel,
+					fenceLiveSteering: fenceLiveSteering || previous?.fenceLiveSteering,
+				};
+			}
 
 			// The selection stays in agent state; only this request uses the routed model. A routing
 			// failure rejects, which ends the run with an error response. Only messages the user wrote
@@ -1031,6 +1161,7 @@ export class AgentSession {
 			// The route stands: the router already decided this request. The state entry does not change
 			// the projection.
 			if (this._exceedsCompactionThreshold(route.model, projection)) {
+				fenceLiveSteering = true;
 				await this._runAutoCompaction("threshold", false);
 				({ previous, context } = await prepare());
 			}
@@ -1038,7 +1169,13 @@ export class AgentSession {
 				await this._waitForPauseBoundary(signal);
 				signal?.throwIfAborted();
 			}
-			return { ...previous, context, model: route.model, thinkingLevel: route.thinkingLevel };
+			return {
+				...previous,
+				context,
+				model: route.model,
+				thinkingLevel: route.thinkingLevel,
+				fenceLiveSteering: fenceLiveSteering || previous?.fenceLiveSteering,
+			};
 		};
 	}
 
@@ -1158,9 +1295,36 @@ export class AgentSession {
 				? async (_turn: PrepareNextTurnContext, signal?: AbortSignal) => await this.agent.prepareNextTurn?.(signal)
 				: undefined);
 		this.agent.prepareNextTurnWithContext = async (turn, signal) => {
-			const context = await this._compactBeforeNextAssistantResponse(turn.context);
-			await this._drainPendingReload();
+			const staged = turn.stagedSteering;
+			let context: AgentContext;
+			let fenceLiveSteering = false;
+			const branch = turn.liveSteering ? this.sessionManager.getBranch() : [];
+			const latestCompaction = getLatestCompactionEntry(branch);
+			const assistantEntryId = turn.liveSteering && this._findPersistedMessageEntryId(turn.message);
+			const compactedAtBoundary =
+				latestCompaction !== null &&
+				branch.findIndex(({ id }) => id === latestCompaction.id) >
+					branch.findIndex(({ id }) => id === assistantEntryId);
+			if (staged) {
+				const projection = this.sessionManager.buildSessionProjection();
+				const messages = [...projection.messages, staged];
+				if (compactedAtBoundary || !this._canStageSteeringRequest({ ...projection, messages }, signal)) {
+					return { declineStagedSteering: true };
+				}
+				context = { ...turn.context, messages: projection.messages };
+			} else {
+				context = await this._compactBeforeNextAssistantResponse(turn.context);
+				const reloaded = await this._drainPendingReload();
+				fenceLiveSteering =
+					turn.liveSteering === "automatic" &&
+					(compactedAtBoundary ||
+						reloaded ||
+						getLatestCompactionEntry(this.sessionManager.getBranch())?.id !== latestCompaction?.id);
+			}
 			const previousSnapshot = await previousPrepareNextTurnWithContext?.({ ...turn, context }, signal);
+			if (staged && (previousSnapshot?.declineStagedSteering || previousSnapshot?.messages?.length)) {
+				return { declineStagedSteering: true };
+			}
 			const nextContext = previousSnapshot?.context ?? context;
 			const runOptions = this._runSystemPromptOptions ?? this._baseSystemPromptOptions;
 			const options = normalizeBuildSystemPromptOptions({
@@ -1170,11 +1334,22 @@ export class AgentSession {
 				toolGuidelines: { ...this._baseSystemPromptOptions.toolGuidelines, ...runOptions.toolGuidelines },
 			});
 			const updateMessage = this._preparePromptAndToolLoadout(options, nextContext.messages);
+			if (staged) {
+				const changes = getToolStateChanges(
+					getCurrentTools(nextContext.messages),
+					this.agent.state.tools.map(toToolDeclaration),
+				);
+				// A system/loadout patch belongs to history, not to an uncommitted preview.
+				if (updateMessage || changes.toolsAdded.length || changes.toolsRemoved.length) {
+					return { declineStagedSteering: true };
+				}
+			}
 			// Keep session.systemPrompt and ctx.getSystemPrompt() in step with what the provider sees.
 			this._runSystemPromptOptions = options;
 
 			return {
 				...previousSnapshot,
+				fenceLiveSteering: fenceLiveSteering || previousSnapshot?.fenceLiveSteering,
 				context: {
 					...nextContext,
 					tools: this.agent.state.tools.slice(),
@@ -1340,11 +1515,24 @@ export class AgentSession {
 		return true;
 	}
 
+	private _queuedUserInputs(lane: "steering" | "followUp"): { id: string; text: string }[] {
+		return this.agent
+			.getQueuedInputs(lane)
+			.flatMap(({ id, message }) =>
+				message.role === "user" ? [{ id, text: contentText(message.content, "") }] : [],
+			);
+	}
+
 	private _emitQueueUpdate(): void {
+		const steering = this._queuedUserInputs("steering");
+		const followUp = this._queuedUserInputs("followUp");
+		const steeringInFlight = this.getInFlightSteeringText();
+		this._displayedInputIds = new Set([...steering, ...followUp].map(({ id }) => id));
 		this._emit({
 			type: "queue_update",
-			steering: [...this._steeringMessages],
-			followUp: [...this._followUpMessages],
+			steering: steering.map(({ text }) => text),
+			followUp: followUp.map(({ text }) => text),
+			...(steeringInFlight !== undefined && { steeringInFlight }),
 		});
 	}
 
@@ -1379,9 +1567,24 @@ export class AgentSession {
 			this._isAgentRunActive = false;
 			this._isEmittingAgentSettled = true;
 			try {
-				this._cacheWarmer?.onAgentSettled();
+				try {
+					this.recordSteeringRecovery();
+				} catch (error) {
+					this._extensionRunner.emitError({
+						extensionPath: "<runtime>",
+						event: "live_steering_recovery",
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+				if (this._stopAutomaticWork) this._cacheWarmer?.cancel();
+				else this._cacheWarmer?.onAgentSettled();
 				const aborted = this._agentRunAbortRequested;
-				await this._extensionRunner.emit({ type: "agent_settled", aborted });
+				const recovery = this.getPendingSteeringRecovery();
+				await this._extensionRunner.emit({
+					type: "agent_settled",
+					aborted,
+					...(recovery.length > 0 && { pendingSteeringRecovery: recovery }),
+				});
 				this._emit({ type: "agent_settled", aborted });
 			} finally {
 				this._isEmittingAgentSettled = false;
@@ -1397,6 +1600,7 @@ export class AgentSession {
 			try {
 				while (
 					!this._admissionsFenced &&
+					!this._stopAutomaticWork &&
 					!this.agent.hasUnrecordedInputs() &&
 					this._deferredSettledInputs.length > 0
 				) {
@@ -1450,7 +1654,14 @@ export class AgentSession {
 
 	/** Internal handler for agent events - shared by subscribe and reconnect */
 	private _handleAgentEvent = async (event: AgentEvent): Promise<void> => {
-		if (event.type === "agent_end") this._pendingAssistantOutput = [];
+		if (event.type === "agent_end") {
+			this._pendingAssistantOutput = [];
+			if (event.noAutomaticContinuation) {
+				this._stopAutomaticWork = true;
+				// Agent state may already contain an emitted correction whose append rolled back.
+				this._refreshFinalizedContext();
+			}
+		}
 		// An abort requested while the run was starting, e.g. during before_agent_start, stops it
 		// here. agent_start is awaited before the first request.
 		if (event.type === "agent_start" && this._agentRunAbortRequested) this.agent.abort();
@@ -1467,24 +1678,10 @@ export class AgentSession {
 				this._nestedToolCalls.clear();
 			}
 		}
-		// When a user message starts, check if it's from either queue and remove it BEFORE emitting
-		// This ensures the UI sees the updated queue state
 		if (event.type === "message_start" && event.message.role === "user") {
 			this._overflowRecoveryAttempted = false;
-			const messageText = contentText(event.message.content, "");
-			// Check steering queue first
-			const steeringIndex = this._steeringMessages.indexOf(messageText);
-			if (steeringIndex !== -1) {
-				this._steeringMessages.splice(steeringIndex, 1);
-				this._emitQueueUpdate();
-			} else {
-				// Check follow-up queue
-				const followUpIndex = this._followUpMessages.indexOf(messageText);
-				if (followUpIndex !== -1) {
-					this._followUpMessages.splice(followUpIndex, 1);
-					this._emitQueueUpdate();
-				}
-			}
+			const id = this.agent.getEmittingInputId();
+			if (id !== undefined && this._displayedInputIds.has(id)) this._emitQueueUpdate();
 		}
 		// Prepared/replayed input uses custom messages, including initial and nextTurn input.
 		// Normalize before events and persistence, with the model selected for this delivery (#11738).
@@ -1497,36 +1694,39 @@ export class AgentSession {
 			await this._normalizeMessageImages(event.message);
 		}
 
-		// Emit to extensions first, then notify public listeners.
+		// Keep the normal extension lifecycle, but don't render a confirmed correction until it is saved.
+		const committingLiveSteering =
+			(event.type === "message_start" || event.type === "message_end") && this.agent.isEmittingLiveSteering();
 		await this._emitExtensionEvent(event);
-		this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
+		if (!committingLiveSteering) {
+			this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
+		}
 
 		// Handle session persistence
 		if (event.type === "message_end") {
-			const oldLeaf = this.sessionManager.getLeafId();
-			try {
-				if (event.message.role === "custom") {
-					this.sessionManager.appendCustomMessageEntry(
-						event.message.customType,
-						event.message.content,
-						event.message.display,
-						event.message.details,
-					);
-				} else if (
-					event.message.role === "system" ||
-					event.message.role === "user" ||
-					event.message.role === "assistant" ||
-					event.message.role === "toolResult"
-				) {
-					this.sessionManager.appendMessage(event.message);
-				}
-			} finally {
-				// Only a surviving leaf advance transfers ownership to session history.
-				// A failed append rolls back, leaving admitted input pending.
-				const entryId = this.sessionManager.getLeafId();
-				if (entryId && entryId !== oldLeaf) {
-					this._entryIdsByMessage.set(event.message, entryId);
-					this.agent.markInputRecorded(event.message);
+			let entryId: string | undefined;
+			if (event.message.role === "custom") {
+				entryId = this.sessionManager.appendCustomMessageEntry(
+					event.message.customType,
+					event.message.content,
+					event.message.display,
+					event.message.details,
+				);
+			} else if (
+				event.message.role === "system" ||
+				event.message.role === "user" ||
+				event.message.role === "assistant" ||
+				event.message.role === "toolResult"
+			) {
+				entryId = this.sessionManager.appendMessage(event.message);
+			}
+			// A rolled-back append leaves the emitting occurrence owned by the Agent.
+			if (entryId !== undefined) {
+				this._entryIdsByMessage.set(event.message, entryId);
+				this.agent.markInputRecorded(event.message);
+				if (committingLiveSteering) {
+					this._emit({ type: "message_start", message: event.message });
+					this._emit(event);
 				}
 			}
 			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
@@ -1534,6 +1734,7 @@ export class AgentSession {
 			if (event.message.role === "assistant") {
 				const assistantMsg = event.message as AssistantMessage;
 				this._lastAssistantMessage = assistantMsg;
+				this._stopAutomaticWork ||= assistantMsg.retryDisposition === "no-replay";
 				if (assistantMsg.stopReason !== "error" && assistantMsg.stopReason !== "length") {
 					this._overflowRecoveryAttempted = false;
 				}
@@ -1562,7 +1763,7 @@ export class AgentSession {
 	};
 
 	private _willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {
-		if (this._agentRunAbortRequested) return false;
+		if (this._agentRunAbortRequested || this._stopAutomaticWork || event.noAutomaticContinuation) return false;
 		const settings = this.settingsManager.getRetrySettings();
 		if (!settings.enabled || this._retryAttempt >= settings.maxRetries) {
 			return false;
@@ -1670,6 +1871,8 @@ export class AgentSession {
 			await this._extensionRunner.emit({ type: "agent_start" });
 		} else if (event.type === "agent_end") {
 			await this._extensionRunner.emit({ type: "agent_end", messages: event.messages });
+		} else if (event.type === "live_steering_fallback") {
+			await this._extensionRunner.emit(event);
 		} else if (event.type === "turn_start") {
 			const extensionEvent: TurnStartEvent = {
 				type: "turn_start",
@@ -1700,6 +1903,7 @@ export class AgentSession {
 				type: "message_end",
 				message: event.message,
 			};
+			const noReplay = event.message.role === "assistant" && event.message.retryDisposition === "no-replay";
 			const replacement = await this._extensionRunner.emitMessageEnd(extensionEvent);
 			if (replacement) {
 				// Untyped extension handlers can return messages with null/missing content;
@@ -1714,6 +1918,8 @@ export class AgentSession {
 						: replacement;
 				this._replaceMessageInPlace(event.message, normalized);
 			}
+			// A message rewrite cannot turn an ambiguous provider request into a safe retry.
+			if (noReplay && event.message.role === "assistant") event.message.retryDisposition = "no-replay";
 		} else if (event.type === "tool_execution_start") {
 			const extensionEvent: ToolExecutionStartEvent = {
 				type: "tool_execution_start",
@@ -1791,6 +1997,7 @@ export class AgentSession {
 			"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
 		);
 		this._disconnectFromAgent();
+		this.agent.onSteeringQueueChanged = undefined;
 		this._eventListeners = [];
 		if (this._cacheWarmer) {
 			this._cacheWarmer.onWarmed = undefined;
@@ -2308,6 +2515,7 @@ export class AgentSession {
 			);
 		}
 		this._agentRunAbortRequested = false;
+		this._stopAutomaticWork = false;
 		this._isAgentRunActive = true;
 		let runStarted = false;
 		try {
@@ -2345,7 +2553,12 @@ export class AgentSession {
 				if (operationGeneration !== this._pauseCancellationGeneration) break;
 
 				const postRunContinuation = await this._handlePostAgentRun();
-				if (operationGeneration !== this._pauseCancellationGeneration || this._agentRunAbortRequested) break;
+				if (
+					operationGeneration !== this._pauseCancellationGeneration ||
+					this._agentRunAbortRequested ||
+					this._stopAutomaticWork
+				)
+					break;
 				if (postRunContinuation === true) {
 					if (this._pauseState !== "unpaused") await this._waitForPauseBoundary();
 					if (operationGeneration !== this._pauseCancellationGeneration || this._agentRunAbortRequested) break;
@@ -2475,7 +2688,7 @@ export class AgentSession {
 			this._finishCancelledRetry();
 			return false;
 		}
-		if (!message) return this.agent.hasQueuedMessages();
+		if (!message) return !this._stopAutomaticWork && this.agent.hasQueuedMessages();
 
 		if (this._isRetryableError(message)) {
 			const retry = await this._prepareRetry(message);
@@ -2501,6 +2714,7 @@ export class AgentSession {
 			this._retryAttempt = 0;
 		}
 
+		if (this._stopAutomaticWork) return false;
 		if (await this._checkCompaction(message)) {
 			return !this._agentRunAbortRequested;
 		}
@@ -2912,9 +3126,17 @@ export class AgentSession {
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
 	private _queueSteer(text: string, images?: ImageContent[]): void {
+		// The live provider may send admitted text before request projection. Skill headers
+		// can carry local paths that a context hook replaces, even if the header was typed.
+		const blockLiveSteering =
+			/^<skill name="[^"]+" location="[^"]+">\n/.test(text) &&
+			(this._extensionRunner.hasHandlers("context") || this._extensionRunner.hasHandlers("context_with_system"))
+				? "context hook may rewrite skill text"
+				: undefined;
 		this._queuePreparedMessages(
 			[{ role: "user", content: [{ type: "text", text }, ...(images ?? [])], timestamp: Date.now() }],
 			"steer",
+			blockLiveSteering,
 		);
 	}
 
@@ -2928,7 +3150,11 @@ export class AgentSession {
 		);
 	}
 
-	private _queuePreparedMessages(messages: AgentMessage[], behavior: "steer" | "followUp"): void {
+	private _queuePreparedMessages(
+		messages: AgentMessage[],
+		behavior: "steer" | "followUp",
+		blockLiveSteering?: string,
+	): void {
 		for (const message of messages) {
 			if (
 				message.role === "user" &&
@@ -2937,12 +3163,8 @@ export class AgentSession {
 			) {
 				this._queuedMessagesWithImages.add(message);
 			}
-			this.agent[behavior](message);
-			if (message.role === "user") {
-				const text = contentText(message.content, "");
-				if (behavior === "steer") this._steeringMessages.push(text);
-				else this._followUpMessages.push(text);
-			}
+			if (behavior === "steer") this.agent.steer(message, { blockLiveSteering });
+			else this.agent.followUp(message);
 		}
 		this._emitQueueUpdate();
 	}
@@ -3162,10 +3384,8 @@ export class AgentSession {
 	 * @returns Object with steering and followUp arrays
 	 */
 	clearQueue(): { steering: string[]; followUp: string[] } {
-		const steering = [...this._steeringMessages];
-		const followUp = [...this._followUpMessages];
-		this._steeringMessages = [];
-		this._followUpMessages = [];
+		const steering = this._queuedUserInputs("steering").map(({ text }) => text);
+		const followUp = this._queuedUserInputs("followUp").map(({ text }) => text);
 		this.agent.clearAllQueues();
 		this._emitQueueUpdate();
 		return { steering, followUp };
@@ -3173,17 +3393,72 @@ export class AgentSession {
 
 	/** Number of pending messages (includes both steering and follow-up) */
 	get pendingMessageCount(): number {
-		return this._steeringMessages.length + this._followUpMessages.length;
+		return this._queuedUserInputs("steering").length + this._queuedUserInputs("followUp").length;
 	}
 
 	/** Get pending steering messages (read-only) */
 	getSteeringMessages(): readonly string[] {
-		return this._steeringMessages;
+		return this._queuedUserInputs("steering").map(({ text }) => text);
 	}
 
 	/** Get pending follow-up messages (read-only) */
 	getFollowUpMessages(): readonly string[] {
-		return this._followUpMessages;
+		return this._queuedUserInputs("followUp").map(({ text }) => text);
+	}
+
+	/** Admitted correction to display separately from editable queued messages. */
+	getInFlightSteeringText(): string | undefined {
+		const message = this.agent.getInFlightSteering();
+		return message && contentText(message.content, "");
+	}
+
+	/** Recoverable steering input that still belongs to this session, not the editor queue. */
+	getPendingSteeringRecovery(): SteeringRecovery[] {
+		return this.agent.getQuarantinedInputs().map(({ id, message, disposition }) => ({
+			id,
+			text: contentText(message.content, ""),
+			disposition,
+		}));
+	}
+
+	/** Read the latest recoverable correction without consuming it or leaving the active branch. */
+	getLatestSteeringRecovery(): SteeringRecovery | undefined {
+		const pending = this.getPendingSteeringRecovery().at(-1);
+		if (pending) return pending;
+		for (const entry of this.sessionManager.getBranch().reverse()) {
+			if (entry.type !== "custom" || entry.customType !== STEERING_RECOVERY_ENTRY) continue;
+			const data = entry.data as Partial<SteeringRecovery> | null | undefined;
+			if (
+				typeof data?.id === "string" &&
+				typeof data.text === "string" &&
+				(data.disposition === "unknown" || data.disposition === "confirmed")
+			) {
+				return { id: data.id, text: data.text, disposition: data.disposition };
+			}
+		}
+		return undefined;
+	}
+
+	/** Persist recovery in the original session before it can be replaced. Failed writes leave the input retained. */
+	recordSteeringRecovery(): void {
+		for (const recovery of this.getPendingSteeringRecovery()) {
+			if (!this.sessionManager.isPersisted()) {
+				throw new Error(
+					"Cannot save live steering recovery in a nonpersistent session; the input remains available in this session.",
+				);
+			}
+			let entryId: string;
+			try {
+				entryId = this.sessionManager.appendCustomEntry(STEERING_RECOVERY_ENTRY, recovery);
+			} catch (error) {
+				throw new Error("Could not save live steering recovery; the input remains available in this session.", {
+					cause: error,
+				});
+			}
+			this.agent.removeQuarantinedInput(recovery.id);
+			const entry = this.sessionManager.getEntry(entryId);
+			if (entry) this._emit({ type: "entry_appended", entry });
+		}
 	}
 
 	get resourceLoader(): ResourceLoader {
@@ -3304,6 +3579,7 @@ export class AgentSession {
 			if (this._handoffFlushError) throw this._handoffFlushError.error;
 			this._flushPendingBashMessages();
 			this._flushPendingCustomMessages();
+			this.recordSteeringRecovery();
 			// Materialize before destructive extraction: a write failure leaves all
 			// pending payloads owned by this session.
 			this.sessionManager.ensurePersisted();
@@ -3314,8 +3590,6 @@ export class AgentSession {
 			this._pendingNextTurnMessages = [];
 			const deferred = this._deferredSettledInputs.flatMap((record) => record.prepared ?? [record.input]);
 			this._deferredSettledInputs.length = 0;
-			this._steeringMessages = [];
-			this._followUpMessages = [];
 			return {
 				requestId,
 				sessionId: this.sessionId,
@@ -3942,6 +4216,7 @@ export class AgentSession {
 	 * @returns Whether the post-run loop should call `agent.continue()` for overflow recovery or queued messages
 	 */
 	private async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
+		if (assistantMessage.retryDisposition === "no-replay") return false;
 		const settings = this.settingsManager.getCompactionSettings(this.model);
 		if (!settings.enabled) return false;
 
@@ -4467,6 +4742,7 @@ export class AgentSession {
 				},
 				hasPendingMessages: () => this.agent.hasQueuedMessages(),
 				hasPendingSteeringMessages: () => this.agent.hasQueuedMessages("steering"),
+				getLatestSteeringRecovery: () => this.getLatestSteeringRecovery(),
 				shutdown: () => {
 					this._extensionShutdownHandler?.();
 				},
@@ -4809,6 +5085,7 @@ export class AgentSession {
 	 * Context overflow errors are NOT retryable (handled by compaction instead).
 	 */
 	private _isRetryableError(message: AssistantMessage): boolean {
+		if (this._stopAutomaticWork || message.retryDisposition === "no-replay") return false;
 		// Context overflow is handled by compaction, not retry.
 		if (isContextOverflow(message, (this._modelForMessage(message) ?? this.model)?.contextWindow ?? 0)) return false;
 		return isRetryableAssistantError(message);
@@ -5103,16 +5380,14 @@ export class AgentSession {
 			);
 		}
 
-		const oldLeafId = this.sessionManager.getLeafId();
 		const targetEntry = this.sessionManager.getEntry(targetId);
 		if (!targetEntry) {
 			throw new Error(`Entry ${targetId} not found`);
 		}
 		const { newLeafId, editorText } = resolveTreeNavigationTarget(targetEntry);
 
-		// No-op only when the selected entry is the leaf and stays the leaf. A user or custom message at the
-		// leaf moves it to the parent; one whose parent is the leaf still returns its text for the editor.
-		if (targetId === oldLeafId && newLeafId === targetId) {
+		// A selected user or custom message moves the leaf to its parent.
+		if (targetId === this.sessionManager.getLeafId() && newLeafId === targetId) {
 			return { cancelled: false };
 		}
 
@@ -5121,8 +5396,12 @@ export class AgentSession {
 			throw new Error("No model available for summarization");
 		}
 
-		// Collect entries to summarize (from old leaf to the common ancestor with the new leaf). A selected
-		// user or custom message leaves the context too, so it is summarized with the rest of the branch.
+		// Save a correction retained after a failed write before changing its branch.
+		this.recordSteeringRecovery();
+		const oldLeafId = this.sessionManager.getLeafId();
+
+		// A selected user or custom message leaves the context too, so it is summarized
+		// with the rest of the branch up to the common ancestor with the new leaf.
 		const { entries: entriesToSummarize, commonAncestorId } = collectEntriesForBranchSummary(
 			this.sessionManager,
 			oldLeafId,

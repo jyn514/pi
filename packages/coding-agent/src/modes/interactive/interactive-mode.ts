@@ -72,6 +72,7 @@ import {
 	type AgentSessionEvent,
 	parseSkillBlock,
 	resolveTreeNavigationTarget,
+	STEERING_RECOVERY_ENTRY,
 } from "../../core/agent-session.ts";
 import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
 import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
@@ -2546,6 +2547,7 @@ export class InteractiveMode {
 			},
 			hasPendingMessages: () => this.session.agent.hasQueuedMessages(),
 			hasPendingSteeringMessages: () => this.session.agent.hasQueuedMessages("steering"),
+			getLatestSteeringRecovery: () => this.session.getLatestSteeringRecovery(),
 			shutdown: () => {
 				this.shutdownRequested = true;
 			},
@@ -3734,6 +3736,9 @@ export class InteractiveMode {
 
 			case "entry_appended":
 				if (this.entriesRenderedByBoundaryCompaction.delete(event.entry.id)) break;
+				if (event.entry.type === "custom" && event.entry.customType === STEERING_RECOVERY_ENTRY) {
+					this.showSteeringRecoveryHint();
+				}
 				if (event.entry.type === "custom") {
 					this.addCustomEntryToChat(event.entry);
 					this.ui.requestRender();
@@ -3979,6 +3984,7 @@ export class InteractiveMode {
 			case "agent_settled":
 				// The session records deferred user bash results when the run settles; show them there too.
 				this.flushPendingBashComponents();
+				if (this.session.getPendingSteeringRecovery().length > 0) this.showSteeringRecoveryHint();
 				this.ui.requestRender();
 				await this.checkShutdownRequested();
 				break;
@@ -4180,7 +4186,7 @@ export class InteractiveMode {
 		options?: { populateHistory?: boolean; messageId?: string; timestamp?: string },
 		destination = this.chatContainer,
 	): void {
-		const firstChild = destination.children.length;
+		const firstMessageChild = destination.children.length;
 		switch (message.role) {
 			case "bashExecution": {
 				const component = new BashExecutionComponent(
@@ -4338,7 +4344,7 @@ export class InteractiveMode {
 				const _exhaustive: never = message;
 			}
 		}
-		const component = destination.children.slice(firstChild).find((child) => !(child instanceof Spacer));
+		const component = destination.children.slice(firstMessageChild).find((child) => !(child instanceof Spacer));
 		if (component && destination === this.chatContainer) {
 			this.completedMessageBindings.set(message, new Map([["message", component]]));
 			if (message.role === "custom") this.completedCustomBindings.push({ message, component });
@@ -4782,6 +4788,7 @@ export class InteractiveMode {
 			}
 		}
 		this.renderProjectTrustWarningIfNeeded();
+		this.showSteeringRecoveryHint();
 
 		// Show compaction info if session was compacted
 		const allEntries = this.sessionManager.getEntries();
@@ -5104,13 +5111,46 @@ export class InteractiveMode {
 		}
 	}
 
-	private handleDequeue(): void {
+	private async handleDequeue(): Promise<void> {
 		const restored = this.restoreQueuedMessagesToEditor();
-		if (restored === 0) {
-			this.showStatus("No queued messages to restore");
-		} else {
+		if (restored > 0) {
 			this.showStatus(`Restored ${restored} queued message${restored > 1 ? "s" : ""} to editor`);
+			return;
 		}
+		const session = this.session;
+		const recovery = session.isIdle ? session.getLatestSteeringRecovery() : undefined;
+		if (!recovery) {
+			this.showStatus("No queued messages to restore");
+			return;
+		}
+		const leafId = session.sessionManager.getLeafId();
+		const copy = "Copy correction to editor";
+		const choice = await this.showExtensionSelector(
+			`Recover steering correction?\n${this.steeringRecoveryOutcome(recovery.disposition)} Copying does not send it.`,
+			["Cancel", copy],
+		);
+		if (choice !== copy) return;
+		if (this.session !== session || !session.isIdle || session.sessionManager.getLeafId() !== leafId) {
+			this.showWarning("The session changed while recovery was open. Try again on the intended branch.");
+			return;
+		}
+		const draft = this.editor.getExpandedText?.() ?? this.editor.getText();
+		this.editor.setText(draft ? `${recovery.text}\n\n${draft}` : recovery.text);
+		this.showStatus("Copied steering correction to editor without sending it");
+	}
+
+	private showSteeringRecoveryHint(): void {
+		const recovery = this.session.getLatestSteeringRecovery();
+		if (!recovery) return;
+		const key = this.getAppKeyDisplay("app.message.dequeue");
+		const hint = key ? ` With no messages queued, press ${key} to recover it.` : "";
+		this.showWarning(`${this.steeringRecoveryOutcome(recovery.disposition)}${hint}`);
+	}
+
+	private steeringRecoveryOutcome(disposition: "unknown" | "confirmed"): string {
+		return disposition === "confirmed"
+			? "OpenAI confirmed the correction, but Pi could not add it to the transcript."
+			: "OpenAI may have received the correction. Pi did not resend it.";
 	}
 
 	private updateEditorBorderColor(): void {
@@ -5346,9 +5386,16 @@ export class InteractiveMode {
 			this.pendingMessagesContainer.addChild(component);
 		}
 		const { steering: steeringMessages, followUp: followUpMessages } = this.getAllQueuedMessages();
-		if (steeringMessages.length > 0 || followUpMessages.length > 0) {
+		const steeringInFlight = this.session.getInFlightSteeringText();
+		const hasEditableMessages = steeringMessages.length > 0 || followUpMessages.length > 0;
+		if (steeringInFlight !== undefined || hasEditableMessages) {
 			if (this.outputPadY > 0) {
 				this.pendingMessagesContainer.addChild(new Spacer(this.outputPadY));
+			}
+			if (steeringInFlight !== undefined) {
+				this.pendingMessagesContainer.addChild(
+					new ThemedText(() => `${theme.fg("accent", "Steering in flight:")} ${steeringInFlight}`, 1, 0),
+				);
 			}
 			for (const message of steeringMessages) {
 				const text = theme.fg("dim", `Steering: ${message}`);
@@ -5358,9 +5405,11 @@ export class InteractiveMode {
 				const text = theme.fg("dim", `Follow-up: ${message}`);
 				this.pendingMessagesContainer.addChild(new TruncatedText(text, 1, 0));
 			}
-			const dequeueHint = this.getAppKeyDisplay("app.message.dequeue");
-			const hintText = theme.fg("dim", `↳ ${dequeueHint} to edit all queued messages`);
-			this.pendingMessagesContainer.addChild(new TruncatedText(hintText, 1, 0));
+			if (hasEditableMessages) {
+				const dequeueHint = this.getAppKeyDisplay("app.message.dequeue");
+				const hintText = theme.fg("dim", `↳ ${dequeueHint} to edit all queued messages`);
+				this.pendingMessagesContainer.addChild(new TruncatedText(hintText, 1, 0));
+			}
 		}
 	}
 

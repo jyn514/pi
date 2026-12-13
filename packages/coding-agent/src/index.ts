@@ -26,6 +26,7 @@ export {
 	type SessionHandoff,
 	type SessionInput,
 	type SessionStats,
+	type SteeringRecovery,
 } from "./core/agent-session.ts";
 export { readStoredCredential } from "./core/auth-storage.ts";
 export type { CacheWarmingDecision, CacheWarmingStatus } from "./core/cache-warmer.ts";
@@ -124,6 +125,7 @@ export type {
 	InputSource,
 	KeybindingHints,
 	KeybindingsManager,
+	LiveSteeringFallbackEvent,
 	LoadExtensionsResult,
 	LsToolCallEvent,
 	MarkdownMessageType,

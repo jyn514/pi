@@ -61,7 +61,7 @@ export function estimateMessageTokens(message: Message): number {
 			chars += block.text.length;
 		} else if (block.type === "thinking") {
 			chars += block.thinking.length;
-		} else if (block.type === "webSearch") {
+		} else if (block.type === "webSearch" || block.type === "fileSearch") {
 			chars += safeJsonStringify(block.item).length;
 		} else {
 			chars += block.name.length + safeJsonStringify(block.arguments).length;

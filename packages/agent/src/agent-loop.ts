@@ -9,9 +9,12 @@ import {
 	EventStream,
 	getCurrentTools,
 	getToolStateChanges,
+	type LiveSteeringContinuation,
+	type LiveSteeringRequest,
 	mergeClientIdentity,
 	normalizeContext,
 	PI_ATTRIBUTION,
+	type SimpleStreamOptions,
 	type SystemMessage,
 	type ToolResultMessage,
 	type ToolStateChanges,
@@ -24,6 +27,7 @@ import type {
 	AgentEvent,
 	AgentLoopConfig,
 	AgentMessage,
+	AgentSteeringReservation,
 	AgentTool,
 	AgentToolCall,
 	AgentToolCallOutcome,
@@ -131,7 +135,7 @@ export async function runAgentLoop(
 	await emit({ type: "agent_start" });
 	await emit({ type: "turn_start" });
 	for (const { message, source } of initialInputs) {
-		await emit({ type: "message_start", message });
+		await emit({ type: "message_start", message }, source);
 		await emit({ type: "message_end", message }, source);
 	}
 
@@ -186,6 +190,41 @@ async function runLoop(
 	let config = initialConfig;
 	let lastCompletedTurn: PrepareNextTurnContext | undefined;
 	let explicitContinuation = false;
+	let handoff: SteeringHandoff | undefined;
+	let offered: SteeringHandoff | undefined;
+	const end = async (noAutomaticContinuation?: true) =>
+		emit({ type: "agent_end", messages: newMessages, ...(noAutomaticContinuation && { noAutomaticContinuation }) });
+	const appendInputs = async (entries: ReturnType<typeof declareToolChanges>) => {
+		for (const { message, source } of entries) {
+			await emit({ type: "message_start", message }, source);
+			await emit({ type: "message_end", message }, source);
+			currentContext.messages.push(message);
+			newMessages.push(message);
+		}
+	};
+	const recordSteering = async (candidate: SteeringHandoff): Promise<boolean> => {
+		if (candidate.recorded) return true;
+		if (candidate.reservation.state !== "confirmed") return false;
+		try {
+			const batch = candidate.reservation.select();
+			if (batch.length === 0) return false;
+			await appendInputs(batch.map((message, index) => ({ message, source: { messages: batch, index } })));
+			candidate.recorded = true;
+			candidate.reservation.close();
+			return true;
+		} catch {
+			// A confirmed occurrence stays recoverable until its normal append is acknowledged.
+			return false;
+		}
+	};
+	const settleHandoff = async (candidate: SteeringHandoff, reason?: string): Promise<"ordinary" | "stop"> => {
+		candidate.continuation.close();
+		const recorded = candidate.reservation.state !== "confirmed" || (await recordSteering(candidate));
+		candidate.reservation.close();
+		if (!recorded || candidate.reservation.state === "uncertain") return "stop";
+		if (reason) await emit({ type: "live_steering_fallback", reason });
+		return "ordinary";
+	};
 	const appendMessage = async (message: AssistantMessage): Promise<void> => {
 		await emit({ type: "message_start", message });
 		currentContext.messages.push(message);
@@ -195,157 +234,386 @@ async function runLoop(
 	// Check for steering messages at start (user may have typed while waiting)
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
 
-	// Outer loop: continues when queued follow-up messages arrive after agent would stop
-	while (true) {
-		let hasMoreToolCalls = true;
+	try {
+		await runTurns();
+	} finally {
+		// Covers failures in listeners and preparation as well as adapter failures.
+		for (const candidate of [handoff, offered]) {
+			candidate?.continuation.close();
+			candidate?.reservation.close();
+		}
+	}
 
-		// Inner loop: process tool calls and steering messages
-		while (hasMoreToolCalls || pendingMessages.length > 0) {
-			let preparedMessages: AgentMessage[] = [];
-			if (lastCompletedTurn) {
-				const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
-				if (nextTurnSnapshot) {
-					currentContext = nextTurnSnapshot.context ?? currentContext;
-					preparedMessages = nextTurnSnapshot.messages ?? [];
+	// Outer loop: continues when queued follow-up messages arrive after agent would stop.
+	async function runTurns(): Promise<void> {
+		while (true) {
+			let hasMoreToolCalls = true;
+			let turnStarted = false;
+
+			// Inner loop: process tool calls and steering messages
+			while (hasMoreToolCalls || pendingMessages.length > 0) {
+				const beforePreviewContext = currentContext;
+				const beforePreviewConfig = config;
+				let preparedMessages: AgentMessage[] = [];
+				const staged = handoff?.continuation.kind === "tool-results" ? handoff.reservation.message : undefined;
+				const liveSteering = handoff?.continuation.kind;
+				if (handoff && liveSteering === "automatic") {
+					if (!turnStarted) {
+						await emit({ type: "turn_start" });
+						turnStarted = true;
+					}
+					if (!(await recordSteering(handoff))) {
+						await settleHandoff(handoff);
+						handoff = undefined;
+						return end(true);
+					}
+				}
+				if (lastCompletedTurn) {
+					const nextTurnSnapshot = await config.prepareNextTurn?.({
+						...lastCompletedTurn,
+						context: currentContext,
+						liveSteering,
+						stagedSteering: staged,
+					});
+					if (
+						handoff &&
+						(nextTurnSnapshot?.fenceLiveSteering ||
+							(staged && (nextTurnSnapshot?.declineStagedSteering || nextTurnSnapshot?.messages?.length)))
+					) {
+						const candidate = handoff;
+						handoff = undefined;
+						if ((await settleHandoff(candidate, "The session needed a different next turn")) === "stop")
+							return end(true);
+						if (staged) {
+							pendingMessages = (await config.getSteeringMessages?.()) || [];
+							continue;
+						}
+					}
+					if (nextTurnSnapshot) {
+						currentContext = nextTurnSnapshot.context ?? currentContext;
+						preparedMessages = nextTurnSnapshot.messages ?? [];
+						config = {
+							...config,
+							model: nextTurnSnapshot.model ?? config.model,
+							reasoning:
+								nextTurnSnapshot.thinkingLevel === undefined
+									? config.reasoning
+									: nextTurnSnapshot.thinkingLevel === "off"
+										? undefined
+										: nextTurnSnapshot.thinkingLevel,
+						};
+					}
+					// Preparation can be long-running (for example, compaction). Pick up steering
+					// queued while it ran. Only poll again if the earlier poll returned nothing;
+					// otherwise one-at-a-time mode would deliver two messages in this turn.
+					if (!liveSteering && pendingMessages.length === 0) {
+						pendingMessages = (await config.getSteeringMessages?.()) || [];
+					}
+					if (!turnStarted) {
+						await emit({ type: "turn_start" });
+						turnStarted = true;
+					}
+				}
+
+				// A tool preview cannot write system/tool declarations or other messages to history.
+				const entries = declareToolChanges(currentContext, [preparedMessages, pendingMessages]);
+				if (staged && handoff && entries.length > 0) {
+					const candidate = handoff;
+					handoff = undefined;
+					currentContext = beforePreviewContext;
+					config = beforePreviewConfig;
+					if ((await settleHandoff(candidate, "The next turn needed new transcript entries")) === "stop")
+						return end(true);
+					pendingMessages = (await config.getSteeringMessages?.()) || [];
+					continue;
+				}
+				await appendInputs(entries);
+				pendingMessages = [];
+
+				const originalContext = staged ? beforePreviewContext : currentContext;
+				const originalConfig = staged ? beforePreviewConfig : config;
+				const requestUpdate = await config.prepareRequest?.(
+					{
+						context: staged
+							? { ...currentContext, messages: [...currentContext.messages, staged] }
+							: currentContext,
+						model: config.model,
+						thinkingLevel: config.reasoning ?? "off",
+						liveSteering: handoff?.continuation.kind,
+						stagedSteering: staged,
+					},
+					signal,
+				);
+				if (
+					handoff &&
+					(requestUpdate?.fenceLiveSteering || requestUpdate?.declineStagedSteering || signal?.aborted)
+				) {
+					const candidate = handoff;
+					handoff = undefined;
+					if (
+						(await settleHandoff(
+							candidate,
+							signal?.aborted ? undefined : "The session could not prepare an equivalent next request",
+						)) === "stop" ||
+						signal?.aborted
+					)
+						return end(true);
+					if (staged) {
+						currentContext = originalContext;
+						config = originalConfig;
+						pendingMessages = (await config.getSteeringMessages?.()) || [];
+						continue;
+					}
+				}
+				if (requestUpdate) {
+					if (!staged) currentContext = requestUpdate.context ?? currentContext;
 					config = {
 						...config,
-						model: nextTurnSnapshot.model ?? config.model,
+						model: requestUpdate.model ?? config.model,
 						reasoning:
-							nextTurnSnapshot.thinkingLevel === undefined
+							requestUpdate.thinkingLevel === undefined
 								? config.reasoning
-								: nextTurnSnapshot.thinkingLevel === "off"
+								: requestUpdate.thinkingLevel === "off"
 									? undefined
-									: nextTurnSnapshot.thinkingLevel,
+									: requestUpdate.thinkingLevel,
 					};
 				}
-				// Preparation can be long-running (for example, compaction). Pick up steering
-				// queued while it ran. Only poll again if the earlier poll returned nothing;
-				// otherwise one-at-a-time mode would deliver two messages in this turn.
-				if (pendingMessages.length === 0) {
-					pendingMessages = (await config.getSteeringMessages?.()) || [];
+
+				if (
+					handoff &&
+					lastCompletedTurn &&
+					(config.model.api !== lastCompletedTurn.message.api ||
+						config.model.provider !== lastCompletedTurn.message.provider)
+				) {
+					const candidate = handoff;
+					handoff = undefined;
+					if ((await settleHandoff(candidate, "The next request changed providers or APIs")) === "stop")
+						return end(true);
+					if (staged) {
+						currentContext = originalContext;
+						config = originalConfig;
+						pendingMessages = (await config.getSteeringMessages?.()) || [];
+						continue;
+					}
 				}
-				await emit({ type: "turn_start" });
-			}
 
-			// Process prepared and queued messages before the next assistant response.
-			for (const { message, source } of declareToolChanges(currentContext, [preparedMessages, pendingMessages])) {
-				await emit({ type: "message_start", message });
-				await emit({ type: "message_end", message }, source);
-				currentContext.messages.push(message);
+				const previous = handoff;
+				let canPublish = !previous;
+				let declined = false;
+				const scope = config.reserveSteering ? new AbortController() : undefined;
+				const reserve = config.reserveSteering;
+				let reserving = false;
+				let reservation: AgentSteeringReservation | undefined;
+				const live: LiveSteeringRequest | undefined = scope &&
+					reserve && {
+						reserve: async () => {
+							if (!canPublish || scope.signal.aborted || reserving) return undefined;
+							reserving = true;
+							reservation = await reserve(signal ? AbortSignal.any([signal, scope.signal]) : scope.signal);
+							if (scope.signal.aborted) {
+								reservation?.reject();
+								reservation?.close();
+								return undefined;
+							}
+							return reservation;
+						},
+						offer: (continuation) => {
+							if (scope.signal.aborted || !reservation || offered) {
+								continuation.close();
+								return;
+							}
+							offered = { continuation, reservation, recorded: false };
+						},
+					};
+
+				const requestContext = staged
+					? (requestUpdate?.context ?? { ...currentContext, messages: [...currentContext.messages, staged] })
+					: currentContext;
+				const runRequest = () =>
+					streamAssistantResponse(
+						requestContext,
+						config,
+						signal,
+						emit,
+						streamFunction,
+						{
+							liveSteering: live,
+							liveSteeringContinuation: previous?.continuation,
+							canSendStagedSteering: requestUpdate?.canSendStagedSteering,
+							onLiveSteeringReady:
+								previous &&
+								(async () => {
+									// Append to the real context, never to the uncommitted preview.
+									if (staged) currentContext = originalContext;
+									if (!(await recordSteering(previous))) return false;
+									if (signal?.aborted) return false;
+									if ((await requestUpdate?.validateStagedSteering?.()) === false || signal?.aborted)
+										return false;
+									if (staged) currentContext = requestContext;
+									canPublish = true;
+									return true;
+								}),
+							onLiveSteeringDeclined:
+								previous &&
+								(() => {
+									declined = true;
+								}),
+						},
+						() => canPublish && !declined,
+					);
+				let response: AssistantResponse | undefined;
+				try {
+					response = await (requestUpdate?.withStagedSteeringPreview?.(runRequest) ?? runRequest());
+				} finally {
+					scope?.abort();
+					if (!offered) reservation?.close();
+				}
+				const unresolved = !offered && reservation?.state === "uncertain";
+				if (previous) {
+					handoff = undefined;
+					if (!response) {
+						currentContext = originalContext;
+						config = originalConfig;
+					}
+					const reason =
+						!response && !signal?.aborted && !unresolved
+							? "The proposed successor could not be used for the next request"
+							: undefined;
+					const stopped = (await settleHandoff(previous, reason)) === "stop";
+					if (!response) {
+						if (stopped || signal?.aborted || unresolved) return end(true);
+						if (previous.recorded && lastCompletedTurn) {
+							lastCompletedTurn = { ...lastCompletedTurn, context: currentContext };
+						} else {
+							pendingMessages = (await config.getSteeringMessages?.()) || [];
+						}
+						continue;
+					}
+				}
+				if (!response) throw new Error("Missing assistant response");
+				const { message, retryDisposition, providerFailure } = response;
+				turnStarted = false;
+				handoff = offered;
+				offered = undefined;
 				newMessages.push(message);
-			}
-			pendingMessages = [];
 
-			const requestUpdate = await config.prepareRequest?.(
-				{
-					context: currentContext,
-					model: config.model,
-					thinkingLevel: config.reasoning ?? "off",
-				},
-				signal,
-			);
-			if (requestUpdate) {
-				currentContext = requestUpdate.context ?? currentContext;
-				config = {
-					...config,
-					model: requestUpdate.model ?? config.model,
-					reasoning:
-						requestUpdate.thinkingLevel === undefined
-							? config.reasoning
-							: requestUpdate.thinkingLevel === "off"
-								? undefined
-								: requestUpdate.thinkingLevel,
-				};
-			}
+				if (
+					message.stopReason === "error" ||
+					message.stopReason === "aborted" ||
+					(retryDisposition === "no-replay" && providerFailure)
+				) {
+					lastCompletedTurn = {
+						message,
+						toolResults: [],
+						context: currentContext,
+						newMessages,
+						appendMessage,
+					};
+					await config.finishTurn?.(lastCompletedTurn, signal);
+					await emit({ type: "turn_end", message, toolResults: [] });
+					const stopped = handoff && (await settleHandoff(handoff)) === "stop";
+					handoff = undefined;
+					return end(stopped || unresolved || retryDisposition === "no-replay" ? true : undefined);
+				}
 
-			// Stream assistant response
-			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
-			newMessages.push(message);
+				// Check for tool calls
+				const toolCalls = message.content.filter((c) => c.type === "toolCall");
 
-			if (message.stopReason === "error" || message.stopReason === "aborted") {
+				const toolResults: ToolResultMessage[] = [];
+				let yieldToFollowUps = false;
+				hasMoreToolCalls = false;
+				if (toolCalls.length > 0) {
+					// A "length" stop means the output was cut off by the token limit, so
+					// every tool call in the message may carry truncated arguments. Fail
+					// them all instead of executing potentially borked calls.
+					const executedToolBatch =
+						message.stopReason === "length"
+							? await failToolCallsFromTruncatedMessage(toolCalls, emit)
+							: await executeToolCalls(currentContext, message, config, signal, emit);
+					toolResults.push(...executedToolBatch.messages);
+					hasMoreToolCalls = !executedToolBatch.terminate;
+					yieldToFollowUps = executedToolBatch.yieldToFollowUps;
+
+					for (const result of toolResults) {
+						currentContext.messages.push(result);
+						newMessages.push(result);
+					}
+				}
+
 				lastCompletedTurn = {
 					message,
-					toolResults: [],
+					toolResults,
 					context: currentContext,
 					newMessages,
 					appendMessage,
 				};
-				await config.finishTurn?.(lastCompletedTurn, signal);
-				await emit({ type: "turn_end", message, toolResults: [] });
-				await emit({ type: "agent_end", messages: newMessages });
-				return;
-			}
+				const decision = await config.finishTurn?.(lastCompletedTurn, signal);
+				await emit({ type: "turn_end", message, toolResults });
 
-			// Check for tool calls
-			const toolCalls = message.content.filter((c) => c.type === "toolCall");
+				if (
+					unresolved ||
+					retryDisposition === "no-replay" ||
+					decision?.action === "end" ||
+					((previous || handoff) && signal?.aborted)
+				) {
+					const stopped = handoff && (await settleHandoff(handoff)) === "stop";
+					handoff = undefined;
+					return end(stopped || unresolved || retryDisposition === "no-replay" ? true : undefined);
+				}
 
-			const toolResults: ToolResultMessage[] = [];
-			let yieldToFollowUps = false;
-			hasMoreToolCalls = false;
-			if (toolCalls.length > 0) {
-				// A "length" stop means the output was cut off by the token limit, so
-				// every tool call in the message may carry truncated arguments. Fail
-				// them all instead of executing potentially borked calls.
-				const executedToolBatch =
-					message.stopReason === "length"
-						? await failToolCallsFromTruncatedMessage(toolCalls, emit)
-						: await executeToolCalls(currentContext, message, config, signal, emit);
-				toolResults.push(...executedToolBatch.messages);
-				hasMoreToolCalls = !executedToolBatch.terminate;
-				yieldToFollowUps = executedToolBatch.yieldToFollowUps;
+				if (handoff?.continuation.kind === "automatic") {
+					const correlated = await handoff.continuation.ready;
+					if (!correlated || signal?.aborted) {
+						const stopped = (await settleHandoff(handoff)) === "stop";
+						handoff = undefined;
+						if (stopped || signal?.aborted) return end(true);
+					}
+				}
+				if (handoff) {
+					// The handoff has first claim on the next request, including an explicit continue decision.
+					hasMoreToolCalls = true;
+					explicitContinuation = false;
+					continue;
+				}
 
-				for (const result of toolResults) {
-					currentContext.messages.push(result);
-					newMessages.push(result);
+				explicitContinuation = decision?.action === "continue";
+				pendingMessages = (await config.getSteeringMessages?.()) || [];
+				if (yieldToFollowUps && pendingMessages.length === 0 && !signal?.aborted) {
+					pendingMessages = (await config.getFollowUpMessages?.()) || [];
+				}
+				if (hasMoreToolCalls || pendingMessages.length > 0) {
+					explicitContinuation = false;
 				}
 			}
 
-			lastCompletedTurn = {
-				message,
-				toolResults,
-				context: currentContext,
-				newMessages,
-				appendMessage,
-			};
-			const decision = await config.finishTurn?.(lastCompletedTurn, signal);
-			await emit({ type: "turn_end", message, toolResults });
-
-			if (decision?.action === "end") {
-				await emit({ type: "agent_end", messages: newMessages });
-				return;
-			}
-
-			explicitContinuation = decision?.action === "continue";
-			pendingMessages = (await config.getSteeringMessages?.()) || [];
-			if (yieldToFollowUps && pendingMessages.length === 0 && !signal?.aborted) {
-				pendingMessages = (await config.getFollowUpMessages?.()) || [];
-			}
-			if (hasMoreToolCalls || pendingMessages.length > 0) {
+			// Agent would stop here. Check for follow-up messages.
+			const followUpMessages = (await config.getFollowUpMessages?.()) || [];
+			if (followUpMessages.length > 0) {
+				// Set as pending so inner loop processes them
 				explicitContinuation = false;
+				pendingMessages = followUpMessages;
+				continue;
 			}
+
+			// No natural request was selected, so fulfill the continuation decision with one context-only turn.
+			if (explicitContinuation) {
+				explicitContinuation = false;
+				continue;
+			}
+
+			// No more messages, exit
+			break;
 		}
 
-		// Agent would stop here. Check for follow-up messages.
-		const followUpMessages = (await config.getFollowUpMessages?.()) || [];
-		if (followUpMessages.length > 0) {
-			// Set as pending so inner loop processes them
-			explicitContinuation = false;
-			pendingMessages = followUpMessages;
-			continue;
-		}
-
-		// No natural request was selected, so fulfill the continuation decision with one context-only turn.
-		if (explicitContinuation) {
-			explicitContinuation = false;
-			continue;
-		}
-
-		// No more messages, exit
-		break;
+		await end();
 	}
-
-	await emit({ type: "agent_end", messages: newMessages });
 }
+
+type SteeringHandoff = {
+	continuation: LiveSteeringContinuation;
+	reservation: AgentSteeringReservation;
+	recorded: boolean;
+};
 
 /**
  * Declare tool loadout changes to the model.
@@ -410,6 +678,12 @@ function withToolChanges(message: SystemMessage, { toolsAdded, toolsRemoved }: T
 	};
 }
 
+type AssistantResponse = {
+	message: AssistantMessage;
+	retryDisposition: AssistantMessage["retryDisposition"];
+	providerFailure: boolean;
+};
+
 /**
  * Stream an assistant response from the LLM.
  * This is where AgentMessage[] gets transformed to Message[] for the LLM.
@@ -420,7 +694,16 @@ async function streamAssistantResponse(
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 	streamFunction: StreamFn,
-): Promise<AssistantMessage> {
+	steering: Pick<
+		SimpleStreamOptions,
+		| "liveSteering"
+		| "liveSteeringContinuation"
+		| "canSendStagedSteering"
+		| "onLiveSteeringReady"
+		| "onLiveSteeringDeclined"
+	>,
+	canPublish: () => boolean,
+): Promise<AssistantResponse | undefined> {
 	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
 	let messages = context.messages;
 	if (config.transformContext) {
@@ -438,17 +721,30 @@ async function streamAssistantResponse(
 
 	const response = await streamFunction(config.model, llmContext, {
 		...config,
+		...steering,
 		apiKey: resolvedApiKey,
 		identity: mergeClientIdentity(DEFAULT_AGENT_IDENTITY, config.identity),
 		signal,
 	});
-	// Record the requested level, whichever stream function answered.
-	const result = async () => Object.assign(await response.result(), { thinkingLevel: config.reasoning ?? "off" });
-
 	let partialMessage: AssistantMessage | null = null;
 	let addedPartial = false;
+	const finish = async (): Promise<AssistantResponse> => {
+		const message = Object.assign(await response.result(), { thinkingLevel: config.reasoning ?? "off" });
+		// Listeners can rewrite the visible message, but cannot make an ambiguous send retryable.
+		const retryDisposition = message.retryDisposition;
+		const providerFailure = message.stopReason === "error" || message.stopReason === "aborted";
+		if (addedPartial) {
+			context.messages[context.messages.length - 1] = message;
+		} else {
+			context.messages.push(message);
+			await emit({ type: "message_start", message: { ...message } });
+		}
+		await emit({ type: "message_end", message });
+		return { message, retryDisposition, providerFailure };
+	};
 
 	for await (const event of response) {
+		if (!canPublish()) return undefined;
 		switch (event.type) {
 			case "start":
 				partialMessage = event.partial;
@@ -478,31 +774,12 @@ async function streamAssistantResponse(
 				break;
 
 			case "done":
-			case "error": {
-				const finalMessage = await result();
-				if (addedPartial) {
-					context.messages[context.messages.length - 1] = finalMessage;
-				} else {
-					context.messages.push(finalMessage);
-				}
-				if (!addedPartial) {
-					await emit({ type: "message_start", message: { ...finalMessage } });
-				}
-				await emit({ type: "message_end", message: finalMessage });
-				return finalMessage;
-			}
+			case "error":
+				return finish();
 		}
 	}
 
-	const finalMessage = await result();
-	if (addedPartial) {
-		context.messages[context.messages.length - 1] = finalMessage;
-	} else {
-		context.messages.push(finalMessage);
-		await emit({ type: "message_start", message: { ...finalMessage } });
-	}
-	await emit({ type: "message_end", message: finalMessage });
-	return finalMessage;
+	return canPublish() ? finish() : undefined;
 }
 
 /**

@@ -67,6 +67,8 @@ export function getPromptCacheTtlMs(model: Model<Api>, options: SimpleStreamOpti
  * different budget, which Anthropic keys the message cache on, and the model could still think for thousands of tokens.
  */
 export function isCacheWarmingReplayable(model: Model<Api>, options: SimpleStreamOptions | undefined): boolean {
+	// A continuation may contain an unrecorded user message or control an active socket.
+	if (options?.enableLiveSteering || options?.liveSteeringContinuation) return false;
 	if (!options?.reasoning || model.api !== "anthropic-messages") return true;
 	return (model as Model<"anthropic-messages">).compat?.forceAdaptiveThinking === true;
 }
@@ -76,7 +78,18 @@ export function isCacheWarmingReplayable(model: Model<Api>, options: SimpleStrea
  * conversation's provider thread state (the refresh repeats the last request).
  */
 export function getCacheWarmingRequestOptions<T extends SimpleStreamOptions>(options: T, signal: AbortSignal): T {
-	return { ...options, maxTokens: 1, disableContinuation: true, maxRetries: 0, signal };
+	return {
+		...options,
+		maxTokens: 1,
+		disableContinuation: true,
+		liveSteering: undefined,
+		liveSteeringContinuation: undefined,
+		canSendStagedSteering: undefined,
+		onLiveSteeringReady: undefined,
+		onLiveSteeringDeclined: undefined,
+		maxRetries: 0,
+		signal,
+	};
 }
 
 /** Decide whether refreshing the cache entry of a `promptTokens`-token request pays for itself in `phase`. */

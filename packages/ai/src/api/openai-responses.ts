@@ -15,6 +15,7 @@ import type {
 	TranscriptContext,
 	Usage,
 } from "../types.ts";
+import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
@@ -26,6 +27,16 @@ import { createGrammarToolInputProperties } from "./constrained-sampling.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
 import { prepareResponsesPrompt, processResponsesStream } from "./openai-responses-shared.ts";
+import {
+	OpenAIResponsesSocketError,
+	resumeOpenAIResponsesSocket,
+	startOpenAIResponsesSocket,
+} from "./openai-responses-websocket.ts";
+import {
+	steeringIncompatibility,
+	websocketCreate,
+	websocketIncompatibility,
+} from "./openai-responses-websocket-request.ts";
 import { buildBaseOptions, resolveSamplingParams } from "./simple-options.ts";
 
 const OPENAI_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]);
@@ -187,7 +198,7 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 				getDeclaredTools(normalizedContext.messages),
 				compat.supportsOpenAIGrammarTools,
 			);
-			const client = createClient(
+			const { client, headers } = createClient(
 				model,
 				normalizedContext,
 				apiKey,
@@ -208,29 +219,137 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 			if (nextParams !== undefined) {
 				params = nextParams as ResponseCreateParamsStreaming;
 			}
-			const requestOptions = {
-				...(options?.signal ? { signal: options.signal } : {}),
-				...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
-				maxRetries: 0,
-			};
-			const { data: openaiStream, response } = await retryProviderRequest(
-				() => client.responses.create(params, requestOptions).withResponse(),
-				{
-					maxRetries: options?.maxRetries,
-					maxRetryDelayMs: options?.maxRetryDelayMs,
-					signal: options?.signal,
-					onErrorResponse: (errorResponse) => options?.onResponse?.(errorResponse, model),
-				},
-			);
-			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
-			stream.push({ type: "start", partial: output });
-
-			await processResponsesStream(openaiStream, output, stream, model, {
-				onProviderStreamEvent: options?.onProviderStreamEvent,
+			const processOptions = {
 				serviceTier: options?.serviceTier,
 				grammarToolInputProperties,
-				applyServiceTierPricing: (usage, serviceTier) => applyServiceTierPricing(usage, serviceTier, model),
-			});
+				applyServiceTierPricing: (usage: Usage, serviceTier: OpenAIResponsesOptions["serviceTier"]) =>
+					applyServiceTierPricing(usage, serviceTier, model),
+			};
+			const token = options?.liveSteeringContinuation;
+			const steering = options?.enableLiveSteering ? options.liveSteering : undefined;
+			const wantsWebSocket = options?.enableLiveSteering === true && options.transport === "websocket";
+			const wsHeaders = wantsWebSocket || token ? buildSocketHeaders(client, headers) : undefined;
+			let wsRequest: ReturnType<typeof websocketCreate> | undefined;
+			let wsIncompatibility: string | undefined;
+			if (wantsWebSocket) {
+				if (options.disableContinuation) {
+					wsIncompatibility = "Live steering requires continuation, which is disabled by disableContinuation";
+				} else if (
+					model.provider !== "openai" ||
+					model.baseUrl.replace(/\/$/, "") !== "https://api.openai.com/v1" ||
+					!wsHeaders?.get("authorization")?.startsWith("Bearer ")
+				) {
+					wsIncompatibility =
+						"Public Responses WebSocket requires the OpenAI API endpoint and a bearer credential";
+				} else if (options.fetch) {
+					wsIncompatibility = "OpenAI WebSocket cannot use the configured fetch transport";
+				} else {
+					wsIncompatibility = websocketIncompatibility(params);
+					if (!wsIncompatibility) {
+						wsRequest = websocketCreate(params);
+						wsIncompatibility = steeringIncompatibility(wsRequest);
+						if (wsIncompatibility) wsRequest = undefined;
+					}
+				}
+			}
+			const unavailable = (message: string) => {
+				if (options?.enableLiveSteering) {
+					appendAssistantMessageDiagnostic(output, {
+						type: "openai_live_steering_unavailable",
+						timestamp: Date.now(),
+						details: { message },
+					});
+				}
+			};
+			if (wsIncompatibility) unavailable(`${wsIncompatibility}; using SSE`);
+			let socket: Awaited<ReturnType<typeof startOpenAIResponsesSocket>> | undefined;
+			if (token && wsHeaders) {
+				const resumed = await resumeOpenAIResponsesSocket(
+					token,
+					wsRequest,
+					wsHeaders,
+					steering,
+					options?.signal,
+					options?.onLiveSteeringReady,
+					options?.canSendStagedSteering,
+				);
+				if (resumed.kind === "declined") {
+					options?.onLiveSteeringDeclined?.();
+					stream.end(output);
+					return;
+				}
+				if (resumed.kind === "adopted") socket = resumed;
+				if (resumed.kind === "fresh" && !wsIncompatibility) {
+					unavailable(`${resumed.reason}; starting a fresh request with the recorded correction`);
+				}
+			}
+			if (!socket && wsRequest && wsHeaders) {
+				try {
+					socket = await startOpenAIResponsesSocket(wsRequest, wsHeaders, steering, {
+						signal: options?.signal,
+						connectMs: options?.websocketConnectTimeoutMs,
+						idleMs: options?.timeoutMs,
+						env: options?.env,
+					});
+				} catch (error) {
+					if (!(error instanceof OpenAIResponsesSocketError && error.fallbackReason)) {
+						output.retryDisposition = "no-replay";
+						throw error;
+					}
+					options?.signal?.throwIfAborted();
+					unavailable(`${error.fallbackReason}; using SSE`);
+				}
+			}
+			if (socket) {
+				const { lane, turn } = socket;
+				output.retryDisposition = "no-replay";
+				try {
+					options?.signal?.throwIfAborted();
+					stream.push({ type: "start", partial: output });
+					await processResponsesStream(
+						lane.read(turn, (event) => options?.onProviderStreamEvent?.(event, model)),
+						output,
+						stream,
+						model,
+						{ ...processOptions, allowSteeredBoundary: true },
+					);
+					if (turn.unavailable) unavailable(turn.unavailable);
+					options?.signal?.throwIfAborted();
+					if (output.stopReason === "stop" || output.stopReason === "toolUse" || output.stopReason === "length") {
+						if (lane.finish(turn, steering) !== "uncertain") delete output.retryDisposition;
+					} else {
+						lane.close();
+						lane.finish(turn, steering);
+					}
+				} catch (error) {
+					// Cancellation may race with successor creation. Fence the socket but keep the
+					// confirmed handoff so the Agent can record the correction on its stop path.
+					lane.close();
+					lane.finish(turn, steering);
+					throw error;
+				}
+			} else {
+				const requestOptions = {
+					...(options?.signal ? { signal: options.signal } : {}),
+					...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
+					maxRetries: 0,
+				};
+				const { data: openaiStream, response } = await retryProviderRequest(
+					() => client.responses.create(params, requestOptions).withResponse(),
+					{
+						maxRetries: options?.maxRetries,
+						maxRetryDelayMs: options?.maxRetryDelayMs,
+						signal: options?.signal,
+						onErrorResponse: (errorResponse) => options?.onResponse?.(errorResponse, model),
+					},
+				);
+				await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
+				stream.push({ type: "start", partial: output });
+				await processResponsesStream(openaiStream, output, stream, model, {
+					...processOptions,
+					onProviderStreamEvent: options?.onProviderStreamEvent,
+				});
+			}
 
 			if (options?.signal?.aborted) {
 				throw new Error("Request was aborted");
@@ -324,13 +443,26 @@ function createClient(
 		Object.assign(headers, optionsHeaders);
 	}
 
-	return new OpenAI({
+	const client = new OpenAI({
 		apiKey,
 		baseURL: model.baseUrl,
 		dangerouslyAllowBrowser: true,
 		fetch,
 		defaultHeaders: headers,
 	});
+	return { client, headers };
+}
+
+function buildSocketHeaders(client: OpenAI, defaults: ProviderHeaders): Headers {
+	const headers = new Headers();
+	if (client.apiKey) headers.set("authorization", `Bearer ${client.apiKey}`);
+	if (client.organization) headers.set("openai-organization", client.organization);
+	if (client.project) headers.set("openai-project", client.project);
+	for (const [name, value] of Object.entries(defaults)) {
+		if (value === null) headers.delete(name);
+		else headers.set(name, value);
+	}
+	return headers;
 }
 
 function buildParams(

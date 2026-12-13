@@ -372,6 +372,7 @@ interface AwaitedHandler {
 
 export class ExtensionRunner {
 	private readonly awaitedHandler = new AsyncLocalStorage<AwaitedHandler>();
+	private readonly stagedSteering = new AsyncLocalStorage<() => void>();
 	private extensions: Extension[];
 	private runtime: ExtensionRuntime;
 	private uiContext: ExtensionUIContext;
@@ -386,6 +387,8 @@ export class ExtensionRunner {
 	private isProjectTrustedFn: () => boolean = () => true;
 	private getSignalFn: () => AbortSignal | undefined = () => undefined;
 	private waitForIdleFn: () => Promise<void> = async () => {};
+	private getLatestSteeringRecoveryFn: NonNullable<ExtensionContextActions["getLatestSteeringRecovery"]> = () =>
+		undefined;
 	private handoffFn: ExtensionCommandContext["handoff"] = async () => {
 		throw new Error("Session handoff is not available in this context");
 	};
@@ -486,6 +489,7 @@ export class ExtensionRunner {
 		this.shutdownHandler = contextActions.shutdown;
 		this.getContextUsageFn = contextActions.getContextUsage;
 		this.compactFn = contextActions.compact;
+		this.getLatestSteeringRecoveryFn = contextActions.getLatestSteeringRecovery ?? (() => undefined);
 		this.getSystemPromptFn = contextActions.getSystemPrompt;
 		this.resolveSkillCommandFn = contextActions.resolveSkillCommand ?? (() => undefined);
 		this.getSystemPromptOptionsFn = contextActions.getSystemPromptOptions ?? (() => ({ cwd: this.cwd }));
@@ -963,6 +967,11 @@ export class ExtensionRunner {
 		return this.runtime.getActiveTools();
 	}
 
+	/** Detect request hooks reading the real session while the correction is only staged. */
+	withStagedSteeringPreview<T>(onSessionRead: () => void, run: () => Promise<T>): Promise<T> {
+		return this.stagedSteering.run(onSessionRead, run);
+	}
+
 	/**
 	 * Create an ExtensionContext for use in event handlers and tool execution.
 	 * Context values are resolved at call time, so changes via bindCore/bindUI are reflected.
@@ -990,6 +999,16 @@ export class ExtensionRunner {
 			},
 			get sessionManager() {
 				runner.assertActive();
+				const handler = runner.awaitedHandler.getStore();
+				if (
+					handler?.active &&
+					(handler.event === "context" ||
+						handler.event === "context_with_system" ||
+						handler.event === "before_provider_headers" ||
+						handler.event === "before_provider_request")
+				) {
+					runner.stagedSteering.getStore()?.();
+				}
 				return runner.sessionManager;
 			},
 			get modelRegistry() {
@@ -1011,6 +1030,10 @@ export class ExtensionRunner {
 			isIdle: () => {
 				runner.assertActive();
 				return runner.isIdleFn();
+			},
+			getLatestSteeringRecovery: () => {
+				runner.assertActive();
+				return runner.getLatestSteeringRecoveryFn();
 			},
 			isProjectTrusted: () => {
 				runner.assertActive();

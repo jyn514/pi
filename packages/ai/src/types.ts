@@ -1,5 +1,9 @@
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
-import type { ResponseFunctionWebSearch, ResponseOutputMessage } from "openai/resources/responses/responses.js";
+import type {
+	ResponseFileSearchToolCall,
+	ResponseFunctionWebSearch,
+	ResponseOutputMessage,
+} from "openai/resources/responses/responses.js";
 import type { AnthropicOptions } from "./api/anthropic-messages.ts";
 import type { AzureOpenAIResponsesOptions } from "./api/azure-openai-responses.ts";
 import type { BedrockOptions } from "./api/bedrock-converse-stream.ts";
@@ -227,7 +231,39 @@ export interface ProviderRequestOptions<TModel = Model<Api>> {
 	maxRetryDelayMs?: number;
 }
 
+/** The exact queued occurrence borrowed by a provider for one response. */
+export interface LiveSteeringReservation {
+	message: UserMessage;
+	reject(): void;
+	uncertain(): void;
+	confirm(): void;
+}
+
+/** Provider-owned successor on the original connection. Closing settles unresolved delivery. */
+export interface LiveSteeringContinuation {
+	kind: "automatic" | "tool-results";
+	/** For automatic successors, resolves true after correlation, false on abandonment. */
+	ready?: Promise<boolean>;
+	close(): void;
+}
+
+/** Request-scoped access to normal user input and the next request boundary. */
+export interface LiveSteeringRequest {
+	reserve(): Promise<LiveSteeringReservation | undefined>;
+	offer(continuation: LiveSteeringContinuation): void;
+}
+
 export interface StreamOptions extends ProviderRequestOptions<Model<Api>> {
+	/** Explicit provider opt-in. Does not change the default transport. */
+	enableLiveSteering?: boolean;
+	liveSteering?: LiveSteeringRequest;
+	liveSteeringContinuation?: LiveSteeringContinuation;
+	/** Recheck staged session state after request hooks, before an explicit tool continuation. */
+	canSendStagedSteering?: () => boolean | Promise<boolean>;
+	/** Commit confirmed input before exposing any successor events; false fences the prepared stream. */
+	onLiveSteeringReady?: () => Promise<boolean>;
+	/** Report a decline before any successor events or unconfirmed fresh request. */
+	onLiveSteeringDeclined?: () => void;
 	/**
 	 * Optional callback invoked after each HTTP response is received, including error responses and
 	 * responses to retried attempts. Successful responses are reported before their body stream is consumed.
@@ -470,6 +506,12 @@ export interface WebSearchContent {
 	item: ResponseFunctionWebSearch;
 }
 
+/** A hosted file-search item retained for exact same-model Responses replay. */
+export interface FileSearchContent {
+	type: "fileSearch";
+	item: ResponseFileSearchToolCall;
+}
+
 export interface ImageContent {
 	type: "image";
 	data: string; // base64 encoded image data
@@ -625,7 +667,7 @@ export interface UserMessage {
 
 export interface AssistantMessage {
 	role: "assistant";
-	content: (TextContent | ThinkingContent | WebSearchContent | ToolCall)[];
+	content: (TextContent | ThinkingContent | WebSearchContent | FileSearchContent | ToolCall)[];
 	api: Api;
 	provider: ProviderId;
 	model: string;
@@ -641,6 +683,8 @@ export interface AssistantMessage {
 	deferred?: DeferredHandle;
 	errorMessage?: string;
 	rawStopReason?: string;
+	/** The provider may already have executed this request. Do not retry it automatically. */
+	retryDisposition?: "no-replay";
 	/**
 	 * Provider indication of whether the model explicitly ended its turn.
 	 * Preserved for debugging and does not currently affect agent control flow.

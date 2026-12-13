@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import * as path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { type AutocompleteProvider, CombinedAutocompleteProvider } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, test, vi } from "vitest";
 import { type Component, Container, type Focusable, type OverlayHandle, type TUI } from "../../tui/src/tui.ts";
@@ -188,7 +189,12 @@ describe("InteractiveMode pending user bash output", () => {
 			pendingMessagesContainer,
 			pendingBashComponents,
 			compactionQueuedMessages: [],
-			session: { getSteeringMessages: () => ["steer"], getFollowUpMessages: () => [] },
+			session: {
+				getSteeringMessages: () => ["steer"],
+				getFollowUpMessages: () => [],
+				getInFlightSteeringText: () => "live correction",
+				getPendingSteeringRecovery: () => [],
+			},
 			footer: { invalidate: vi.fn() },
 			programStatus: { handleEvent: vi.fn() },
 			ui: { requestRender: vi.fn() },
@@ -229,7 +235,9 @@ describe("InteractiveMode pending user bash output", () => {
 		fakeThis.setToolsExpanded(true);
 
 		expect(fakeThis.pendingMessagesContainer.children).toContain(component);
-		expect(renderAll(fakeThis.pendingMessagesContainer)).toContain("Steering: steer");
+		const rendered = stripVTControlCharacters(renderAll(fakeThis.pendingMessagesContainer));
+		expect(rendered).toContain("Steering: steer");
+		expect(rendered).toContain("Steering in flight: live correction");
 		expect(component.setExpanded).toHaveBeenCalledWith(true);
 	});
 

@@ -1281,6 +1281,10 @@ Both predicates exclude already-selected input, next-turn asides, and other defe
 Independently loaded extensions requiring steering-only visibility should check that `ctx.hasPendingSteeringMessages` is callable and require an updated Pi core if it is absent.
 
 
+### ctx.getLatestSteeringRecovery()
+
+Returns `{ id, text, disposition }` for the latest recoverable live steering correction on the active branch, or `undefined` if none exists. `disposition` is `"unknown"` if OpenAI may have received it, or `"confirmed"` if Pi could not add a confirmed correction to the transcript. Reading this record does not consume, queue, or send it.
+
 ### ctx.shutdown()
 
 Request a graceful shutdown of pi.
@@ -2265,6 +2269,23 @@ The object form accepts a complete pi-ai `Provider`, including native `auth`, `g
 - `streamSimple` - Custom streaming implementation for non-standard APIs.
 
 See [custom-provider.md](custom-provider.md) for advanced topics: custom streaming APIs, OAuth details, model definition reference.
+
+#### Experimental OpenAI live steering
+
+The `openai-live-steering.ts` example attempts live steering in a saved session with an interactive UI, using the public OpenAI Responses API.
+It uses your existing OpenAI sign-in and lets the endpoint determine model support.
+Load it explicitly with `pi -e ./path/to/openai-live-steering.ts`.
+Before using it in a profile, verify that its late context and provider request hooks do not redact or rewrite queued input, and that your OpenAI sign-in and model accept live steering with the profile's tools.
+
+Enter keeps its normal input processing.
+While OpenAI is streaming, it can receive one admitted plain-text correction and start a successor response after the current output item.
+Already emitted text and work already started are unchanged.
+If Pi cannot attempt live delivery, or OpenAI definitively rejects the correction, Enter still queues it at the ordinary turn boundary.
+The extension reports why an attempted live path falls back.
+Alt+Enter still queues a follow-up.
+If Pi cannot establish delivery, it stops automatic work instead of resending the correction.
+In the terminal, press Alt+Up with no queued messages and choose **Copy correction to editor**. This recovers the latest correction on the active branch without sending it or replacing your draft.
+In RPC, `/recover-steering` opens the correction in a separate editor.
 
 ### pi.unregisterProvider(name)
 

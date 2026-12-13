@@ -57,7 +57,13 @@ import type {
 } from "@earendil-works/pi-tui";
 import type { Static, TSchema } from "typebox";
 import type { Theme } from "../../modes/interactive/theme/theme.ts";
-import type { InputAdmissionResult, PauseState, SessionHandoff, SessionInput } from "../agent-session.ts";
+import type {
+	InputAdmissionResult,
+	PauseState,
+	SessionHandoff,
+	SessionInput,
+	SteeringRecovery,
+} from "../agent-session.ts";
 import type { BashResult } from "../bash-executor.ts";
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../cache-warmer.ts";
 import type { CompactionPreparation, CompactionResult } from "../compaction/index.ts";
@@ -397,6 +403,8 @@ export interface ExtensionContext {
 	hasPendingMessages(): boolean;
 	/** Inspect only still-queued steering messages of every role without consuming them. */
 	hasPendingSteeringMessages(): boolean;
+	/** Read the latest recoverable live correction on the active branch without consuming it. */
+	getLatestSteeringRecovery(): SteeringRecovery | undefined;
 	/** Gracefully shutdown pi and exit. Available in all contexts. */
 	shutdown(): void;
 	/** Get current context usage for the active model. */
@@ -1134,11 +1142,19 @@ export interface AgentBeforeSettleEvent extends BoundaryState {
 	type: "agent_before_settle";
 }
 
+/** Pi could not use live delivery or a proposed successor. */
+export interface LiveSteeringFallbackEvent {
+	type: "live_steering_fallback";
+	reason: string;
+}
+
 /** Fired after an agent run has fully settled and no automatic retry, compaction, or queued continuation will run. */
 export interface AgentSettledEvent {
 	type: "agent_settled";
 	/** Whether the run ended because it was aborted, for example with Escape. */
 	aborted: boolean;
+	/** Live input retained in memory when writing a recovery entry failed. */
+	pendingSteeringRecovery?: readonly SteeringRecovery[];
 }
 
 export type UIPromptKind = "select" | "confirm" | "input" | "editor" | "custom";
@@ -1524,6 +1540,7 @@ export type ExtensionEvent =
 	| AgentEndEvent
 	| AgentBeforeSettleEvent
 	| AgentSettledEvent
+	| LiveSteeringFallbackEvent
 	| UIPromptStartEvent
 	| UIPromptEndEvent
 	| TurnStartEvent
@@ -1789,6 +1806,7 @@ export interface ExtensionAPI {
 		handler: ExtensionHandler<AgentBeforeSettleEvent, AgentBeforeSettleEventResult>,
 	): () => void;
 	on(event: "agent_settled", handler: ExtensionHandler<AgentSettledEvent>): () => void;
+	on(event: "live_steering_fallback", handler: ExtensionHandler<LiveSteeringFallbackEvent>): () => void;
 	on(event: "ui_prompt_start", handler: ExtensionHandler<UIPromptStartEvent>): () => void;
 	on(event: "ui_prompt_end", handler: ExtensionHandler<UIPromptEndEvent>): () => void;
 	on(event: "turn_start", handler: ExtensionHandler<TurnStartEvent>): () => void;
@@ -2369,6 +2387,7 @@ export interface ExtensionContextActions {
 	abort: () => void;
 	hasPendingMessages: ExtensionContext["hasPendingMessages"];
 	hasPendingSteeringMessages: ExtensionContext["hasPendingSteeringMessages"];
+	getLatestSteeringRecovery?: ExtensionContext["getLatestSteeringRecovery"];
 	shutdown: () => void;
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (options?: CompactOptions) => void;

@@ -189,7 +189,7 @@ function assistantContentToText(content: AssistantMessage["content"]): string {
 			if (block.type === "thinking") {
 				return block.thinking;
 			}
-			if (block.type === "webSearch") return JSON.stringify(block.item);
+			if (block.type === "webSearch" || block.type === "fileSearch") return JSON.stringify(block.item);
 			return `${block.name}:${JSON.stringify(block.arguments)}`;
 		})
 		.join("\n");
@@ -427,7 +427,7 @@ async function streamWithDeltas(
 			continue;
 		}
 
-		if (block.type === "webSearch") {
+		if (block.type === "webSearch" || block.type === "fileSearch") {
 			partial.content = [...partial.content, block];
 			continue;
 		}

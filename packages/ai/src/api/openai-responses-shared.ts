@@ -4,6 +4,7 @@ import type {
 	Response,
 	ResponseConfigurationUpdateItemParam,
 	ResponseCreateParamsStreaming,
+	ResponseFunctionToolCall,
 	ResponseInput,
 	ResponseInputContent,
 	ResponseInputImage,
@@ -19,6 +20,7 @@ import { calculateCost } from "../models.ts";
 import type {
 	Api,
 	AssistantMessage,
+	FileSearchContent,
 	ImageContent,
 	Model,
 	StopReason,
@@ -114,6 +116,8 @@ function convertToolResultOutput<TApi extends Api>(
 
 export interface OpenAIResponsesStreamOptions {
 	onProviderStreamEvent?: StreamOptions["onProviderStreamEvent"];
+	/** Public WebSocket uses `incomplete.steered` as an ordinary assistant boundary. */
+	allowSteeredBoundary?: boolean;
 	serviceTier?: ResponseCreateParamsStreaming["service_tier"];
 	grammarToolInputProperties?: ReadonlyMap<string, string>;
 	resolveServiceTier?: (
@@ -400,6 +404,8 @@ function renderResponsesTranscript<TApi extends Api>(
 					} satisfies ResponseOutputMessage);
 				} else if (block.type === "webSearch") {
 					output.push(block.item);
+				} else if (block.type === "fileSearch") {
+					if (isSameModel) output.push(block.item);
 				} else if (block.type === "toolCall") {
 					const toolCall = block as ToolCall;
 					const [callId, itemIdRaw] = toolCall.id.split("|");
@@ -547,12 +553,29 @@ type ResponsesOutputSlot =
 	| { type: "thinking"; block: ThinkingContent; contentIndex: number }
 	| { type: "text"; block: TextContent; contentIndex: number }
 	| { type: "webSearch"; block: WebSearchContent }
+	| { type: "fileSearch"; block: FileSearchContent }
 	| { type: "toolCall"; block: ToolCall; contentIndex: number; input: ToolCallInput };
 
 type ToolCallOutputSlot = Extract<ResponsesOutputSlot, { type: "toolCall" }>;
 
 function responsesMessageText(item: ResponseOutputMessage): string {
 	return item.content?.map((part) => (part.type === "output_text" ? part.text : part.refusal)).join("") ?? "";
+}
+
+/** Either wire record can show that a function call was interrupted despite output_item.done. */
+export function interruptedFunctionCallIds(
+	doneItems: Iterable<ResponseOutputItem>,
+	terminalItems: readonly ResponseOutputItem[],
+): Set<string> {
+	const ids = new Set<string>();
+	for (const items of [doneItems, terminalItems]) {
+		for (const item of items) {
+			if (item.type === "function_call" && (item.status === "incomplete" || item.status === "in_progress")) {
+				ids.add(item.call_id);
+			}
+		}
+	}
+	return ids;
 }
 
 export async function processResponsesStream<TApi extends Api>(
@@ -564,8 +587,10 @@ export async function processResponsesStream<TApi extends Api>(
 ): Promise<void> {
 	let sawTerminalResponseEvent = false;
 	const outputSlots = new Map<number, ResponsesOutputSlot>();
-	// Tool calls whose output_item.done has not arrived yet.
+	// A function call on a steerable stream also needs the terminal response to confirm its completion.
 	const unfinishedToolCalls = new Set<ToolCall>();
+	const deferredFunctionCalls: { slot: ToolCallOutputSlot; item: ResponseFunctionToolCall }[] = [];
+	const finalizedFileSearch = new Set<FileSearchContent>();
 	const reasoningBlocksById = new Map<string, ThinkingContent>();
 	const finalizedTextById = new Map<string, TextContent>();
 	const applyMessagePhaseStopReason = (item: ResponseOutputItem): void => {
@@ -594,6 +619,13 @@ export async function processResponsesStream<TApi extends Api>(
 			const block: WebSearchContent = { type: "webSearch", item };
 			output.content.push(block);
 			const slot = { type: "webSearch", block } satisfies ResponsesOutputSlot;
+			outputSlots.set(outputIndex, slot);
+			return slot;
+		}
+		if (item.type === "file_search_call") {
+			const block: FileSearchContent = { type: "fileSearch", item };
+			output.content.push(block);
+			const slot = { type: "fileSearch", block } satisfies ResponsesOutputSlot;
 			outputSlots.set(outputIndex, slot);
 			return slot;
 		}
@@ -701,6 +733,13 @@ export async function processResponsesStream<TApi extends Api>(
 				const slot = getSlot(index, "webSearch");
 				if (slot?.block.item.id === item.id) slot.block.item = item;
 			}
+			if (item.type === "file_search_call") {
+				const slot = getSlot(index, "fileSearch");
+				if (slot?.block.item.id === item.id) {
+					slot.block.item = item;
+					finalizedFileSearch.add(slot.block);
+				}
+			}
 		}
 		appendReasoningRemovals(output, response.input_transformations);
 		if (response?.id) {
@@ -736,7 +775,37 @@ export async function processResponsesStream<TApi extends Api>(
 		const incompleteDetails = response?.incomplete_details as { reason?: unknown } | null | undefined;
 		const incompleteReason = typeof incompleteDetails?.reason === "string" ? incompleteDetails.reason : undefined;
 		output.rawStopReason = incompleteReason ? `${status}.${incompleteReason}` : status;
-		const mappedStop = mapStopReason(status, incompleteReason);
+		const steered = options?.allowSteeredBoundary && status === "incomplete" && incompleteReason === "steered";
+		if (deferredFunctionCalls.length > 0) {
+			const interrupted = steered
+				? interruptedFunctionCallIds(
+						deferredFunctionCalls.map(({ item }) => item),
+						response.output ?? [],
+					)
+				: undefined;
+			// The end events still address the streaming indexes, before interrupted calls are removed.
+			const partial = steered ? { ...output, content: [...output.content] } : output;
+			for (const { slot, item } of deferredFunctionCalls) {
+				if (interrupted?.has(item.call_id)) continue;
+				unfinishedToolCalls.delete(slot.block);
+				stream.push({
+					type: "toolcall_end",
+					contentIndex: slot.contentIndex,
+					toolCall: slot.block,
+					partial,
+				});
+			}
+		}
+		if (steered) {
+			// The agent dispatches every tool call still present in the final assistant message.
+			output.content = output.content.filter(
+				(block) => block.type !== "toolCall" || !unfinishedToolCalls.has(block),
+			);
+			unfinishedToolCalls.clear();
+		}
+		const mappedStop = steered
+			? { stopReason: "stop" as const, errorMessage: undefined }
+			: mapStopReason(status, incompleteReason);
 		output.stopReason = mappedStop.stopReason;
 		if (mappedStop.errorMessage === undefined) delete output.errorMessage;
 		else output.errorMessage = mappedStop.errorMessage;
@@ -827,6 +896,9 @@ export async function processResponsesStream<TApi extends Api>(
 
 			if (item.type === "web_search_call" && slot?.type === "webSearch") {
 				slot.block.item = item;
+			} else if (item.type === "file_search_call" && slot?.type === "fileSearch") {
+				slot.block.item = item;
+				finalizedFileSearch.add(slot.block);
 			} else if (item.type === "reasoning" && slot?.type === "thinking") {
 				const summaryText = item.summary?.map((s) => s.text).join("\n\n") || "";
 				const contentText = item.content?.map((c) => c.text).join("\n\n") || "";
@@ -856,13 +928,17 @@ export async function processResponsesStream<TApi extends Api>(
 				if (item.arguments) slot.input.arguments.replace(item.arguments);
 				Object.assign(slot.block, slot.input.arguments.finish());
 				if (item.namespace !== undefined) slot.block.namespace = item.namespace;
-				unfinishedToolCalls.delete(slot.block);
-				stream.push({
-					type: "toolcall_end",
-					contentIndex: slot.contentIndex,
-					toolCall: slot.block,
-					partial: output,
-				});
+				if (options?.allowSteeredBoundary) {
+					deferredFunctionCalls.push({ slot, item });
+				} else {
+					unfinishedToolCalls.delete(slot.block);
+					stream.push({
+						type: "toolcall_end",
+						contentIndex: slot.contentIndex,
+						toolCall: slot.block,
+						partial: output,
+					});
+				}
 				outputSlots.delete(event.output_index);
 			} else if (item.type === "custom_tool_call" && slot?.type === "toolCall" && slot.input.kind === "custom") {
 				pushToolCallDelta(slot, closeCustomInput(slot.block, slot.input, item.input));
@@ -902,6 +978,7 @@ export async function processResponsesStream<TApi extends Api>(
 		if (block.type === "webSearch" && (block.item.status === "in_progress" || block.item.status === "searching")) {
 			output.content.splice(i, 1);
 		}
+		if (block.type === "fileSearch" && !finalizedFileSearch.has(block)) output.content.splice(i, 1);
 	}
 	// The agent runs every tool call in the final message. Refuse to hand over calls whose
 	// output_item.done never arrived: their arguments may be cut off or mixed up, e.g. when a

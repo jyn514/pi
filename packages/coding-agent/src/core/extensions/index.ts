@@ -112,6 +112,7 @@ export type {
 	InputSource,
 	KeybindingHints,
 	KeybindingsManager,
+	LiveSteeringFallbackEvent,
 	LoadExtensionsResult,
 	LsToolCallEvent,
 	LsToolResultEvent,

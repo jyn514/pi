@@ -9,7 +9,8 @@ import {
 	type Model,
 } from "@earendil-works/pi-ai/compat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AgentSession } from "../src/core/agent-session.ts";
+import openaiLiveSteering from "../examples/extensions/openai-live-steering.ts";
+import { AgentSession, STEERING_RECOVERY_ENTRY } from "../src/core/agent-session.ts";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { LoadExtensionsResult } from "../src/core/extensions/index.ts";
@@ -186,6 +187,53 @@ describe("RPC prompt response semantics", () => {
 	afterEach(() => {
 		rpcIo.outputLines = [];
 		rpcIo.lineHandler = undefined;
+	});
+
+	it("opens the active branch's steering recovery separately without submitting it", async () => {
+		const { lineHandler, runtimeHost, cleanup } = await startRpcMode({
+			withAuth: false,
+			responseDelayMs: 0,
+			model: getModel("anthropic", "claude-haiku-4-5"),
+			extensionsResult: await createTestExtensionsResult([openaiLiveSteering]),
+		});
+		try {
+			const { session } = runtimeHost;
+			const base = session.sessionManager.appendCustomEntry("test-base");
+			const correction = "change direction\nkeep the tests";
+			session.sessionManager.appendCustomEntry(STEERING_RECOVERY_ENTRY, {
+				id: "recovery",
+				text: correction,
+				disposition: "unknown",
+			});
+			lineHandler(JSON.stringify({ id: "commands", type: "get_commands" }));
+			await vi.waitFor(() => {
+				expect(parseOutputLines(rpcIo.outputLines).find(({ id }) => id === "commands")).toMatchObject({
+					success: true,
+					data: { commands: expect.arrayContaining([expect.objectContaining({ name: "recover-steering" })]) },
+				});
+			});
+			lineHandler(JSON.stringify({ id: "recover", type: "prompt", message: "/recover-steering" }));
+			const editor = await vi.waitFor(() => {
+				const request = parseOutputLines(rpcIo.outputLines).find(({ method }) => method === "editor");
+				expect(request).toMatchObject({ prefill: correction });
+				return request!;
+			});
+			lineHandler(JSON.stringify({ id: editor.id, type: "extension_ui_response", value: correction }));
+			await vi.waitFor(() => expect(getPromptResponses(rpcIo.outputLines, "recover")).toHaveLength(1));
+			await session.navigateTree(base);
+			lineHandler(JSON.stringify({ id: "other-branch", type: "prompt", message: "/recover-steering" }));
+			await vi.waitFor(() => expect(getPromptResponses(rpcIo.outputLines, "other-branch")).toHaveLength(1));
+			const output = parseOutputLines(rpcIo.outputLines);
+			expect(output.filter(({ method }) => method === "editor")).toHaveLength(1);
+			expect(output).toContainEqual(
+				expect.objectContaining({ method: "notify", message: "No live steering correction on this branch." }),
+			);
+			expect(output.some(({ method }) => method === "set_editor_text")).toBe(false);
+			expect(session.messages).toEqual([]);
+			expect(session.pendingMessageCount).toBe(0);
+		} finally {
+			await cleanup();
+		}
 	});
 
 	it("emits one failure response when prompt preflight rejects", async () => {

@@ -11,6 +11,7 @@ import {
 	type ThinkingBudgets,
 	type Transport,
 	toToolDeclaration,
+	type UserMessage,
 } from "@earendil-works/pi-ai";
 import { runAgentLoop, runAgentLoopContinue } from "./agent-loop.ts";
 import { getDefaultStreamFn } from "./stream-fn.ts";
@@ -23,6 +24,7 @@ import type {
 	AgentLoopTurnUpdate,
 	AgentMessage,
 	AgentState,
+	AgentSteeringReservation,
 	AgentTool,
 	BeforeToolCallContext,
 	BeforeToolCallResult,
@@ -44,6 +46,13 @@ function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
 			message.role === "assistant" ||
 			message.role === "toolResult",
 	);
+}
+
+function cloneUserMessage(message: UserMessage): UserMessage {
+	return {
+		...message,
+		content: typeof message.content === "string" ? message.content : message.content.map((part) => ({ ...part })),
+	};
 }
 
 const EMPTY_USAGE = {
@@ -146,10 +155,25 @@ export interface AgentOptions {
 	identity?: ClientIdentity;
 }
 
-type RetainedInput = {
+/** An admitted queue occurrence. Its ID is independent of the message's content and object identity. */
+export type QueuedInput = {
+	id: string;
 	message: AgentMessage;
-	lane: "initial" | "steering" | "followUp";
-	selected: boolean;
+};
+
+/** A live-steering occurrence recoverable separately from ordinary queue work. */
+export type QuarantinedInput = {
+	id: string;
+	message: UserMessage;
+	disposition: "unknown" | "confirmed";
+};
+
+type QueueLane = "steering" | "followUp";
+
+type RetainedInput = QueuedInput & {
+	lane: "initial" | QueueLane;
+	state: "queued" | "selected" | "reserved" | "live-selected";
+	liveSteeringBlock?: { reason: string; observed: boolean };
 };
 
 class PendingMessageQueue {
@@ -167,33 +191,41 @@ class PendingMessageQueue {
 	}
 
 	hasItems(): boolean {
-		return this.messages.length > 0;
+		return this.messages.some(({ state }) => state === "queued");
+	}
+
+	queuedInputs(): RetainedInput[] {
+		return this.messages.filter(({ state }) => state === "queued");
+	}
+
+	peekFirst(): RetainedInput | undefined {
+		return (
+			(this.mode === "one-at-a-time" && this.preferUserMessages
+				? this.messages.find(({ state, message }) => state === "queued" && message.role === "user")
+				: undefined) ?? this.messages.find(({ state }) => state === "queued")
+		);
 	}
 
 	peek(): RetainedInput[] {
-		if (this.mode === "all") return this.messages.slice();
-		const index = this.preferUserMessages
-			? Math.max(
-					0,
-					this.messages.findIndex(({ message }) => message.role === "user"),
-				)
-			: 0;
-		const next = this.messages[index];
+		if (this.mode === "all") return this.queuedInputs();
+		const next = this.peekFirst();
 		return next ? [next] : [];
 	}
 
 	drain(): RetainedInput[] {
 		const drained = this.peek();
-		if (this.mode === "all") {
-			this.messages = [];
-		} else if (drained.length > 0) {
-			this.messages.splice(this.messages.indexOf(drained[0]), 1);
-		}
+		if (this.mode === "all") this.clear();
+		else if (drained.length > 0) this.remove(drained[0]);
 		return drained;
 	}
 
+	remove(input: RetainedInput): void {
+		const index = this.messages.indexOf(input);
+		if (index !== -1) this.messages.splice(index, 1);
+	}
+
 	clear(): void {
-		this.messages = [];
+		this.messages = this.messages.filter(({ state }) => state === "reserved");
 	}
 }
 
@@ -201,6 +233,8 @@ type ActiveRun = {
 	promise: Promise<void>;
 	resolve: () => void;
 	abortController: AbortController;
+	quarantinedSteering: boolean;
+	steeringFallbacks?: string[];
 };
 
 /**
@@ -215,8 +249,13 @@ export class Agent {
 	private readonly steeringQueue: PendingMessageQueue;
 	private readonly followUpQueue: PendingMessageQueue;
 	private retainedInputs: RetainedInput[] = [];
+	private readonly quarantinedInputs = new Map<string, QuarantinedInput>();
+	private readonly inputIdPrefix = crypto.getRandomValues(new Uint32Array(4)).join("-");
+	private nextInputId = 0;
 	private inputBatches = new WeakMap<AgentMessage[], RetainedInput[]>();
-	private recordingInput?: { message: AgentMessage; input: RetainedInput };
+	private emittingInput?: { message: AgentMessage; input: RetainedInput; isMessageEnd: boolean };
+	private steeringReservation?: { input: RetainedInput; admitted: UserMessage; reservation: AgentSteeringReservation };
+	private readonly steeringWaiters = new Set<() => void>();
 
 	public convertToLlm: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
 	public transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
@@ -225,6 +264,8 @@ export class Agent {
 	public onPayload?: SimpleStreamOptions["onPayload"];
 	public onResponse?: SimpleStreamOptions["onResponse"];
 	public onProviderStreamEvent?: SimpleStreamOptions["onProviderStreamEvent"];
+	/** Synchronous, non-throwing observer of changes to queued and in-flight steering visibility. */
+	public onSteeringQueueChanged?: () => void;
 	public beforeToolCall?: (
 		context: BeforeToolCallContext,
 		signal?: AbortSignal,
@@ -310,6 +351,7 @@ export class Agent {
 	/** Controls how queued steering messages are drained. */
 	set steeringMode(mode: QueueMode) {
 		this.steeringQueue.mode = mode;
+		this.notifySteeringWaiters();
 	}
 
 	get steeringMode(): QueueMode {
@@ -325,20 +367,30 @@ export class Agent {
 		return this.followUpQueue.mode;
 	}
 
-	/** Queue a message to be injected after the current assistant turn finishes. */
-	steer(message: AgentMessage): void {
-		this.steeringQueue.enqueue(this.retainInput(message, "steering"));
+	/** Queue a steering occurrence and return its ID. Pass a reason to require ordinary delivery. */
+	steer(message: AgentMessage, options?: { blockLiveSteering?: string }): string {
+		const input = this.retainInput(message, "steering");
+		if (options?.blockLiveSteering !== undefined) {
+			input.liveSteeringBlock = { reason: options.blockLiveSteering, observed: false };
+		}
+		this.steeringQueue.enqueue(input);
+		this.notifySteeringWaiters();
+		return input.id;
 	}
 
-	/** Queue a message to run only after the agent would otherwise stop. */
-	followUp(message: AgentMessage): void {
-		this.followUpQueue.enqueue(this.retainInput(message, "followUp"));
+	/** Queue a message to run when the agent would otherwise stop and return its occurrence ID. */
+	followUp(message: AgentMessage): string {
+		const input = this.retainInput(message, "followUp");
+		this.followUpQueue.enqueue(input);
+		return input.id;
 	}
 
-	/** Remove all queued steering messages. */
+	/** Remove ordinary queued and selected steering inputs, preserving live reservations. */
 	clearSteeringQueue(): void {
 		this.steeringQueue.clear();
-		this.retainedInputs = this.retainedInputs.filter((input) => input.lane !== "steering");
+		this.retainedInputs = this.retainedInputs.filter(
+			(input) => input.lane !== "steering" || input.state === "reserved" || input.state === "live-selected",
+		);
 	}
 
 	/** Remove all queued follow-up messages. */
@@ -347,7 +399,7 @@ export class Agent {
 		this.retainedInputs = this.retainedInputs.filter((input) => input.lane !== "followUp");
 	}
 
-	/** Remove all queued steering and follow-up messages. */
+	/** Clear ordinary steering and follow-up work. Live reservations and recovery records are retained. */
 	clearAllQueues(): void {
 		this.clearSteeringQueue();
 		this.clearFollowUpQueue();
@@ -355,9 +407,9 @@ export class Agent {
 
 	/**
 	 * Inspect still-queued messages of every role without consuming them.
-	 * Omit queue to inspect both lanes. Selected inputs are no longer queued.
+	 * Omit queue to inspect both lanes. Selected and live-reserved inputs are not queued.
 	 */
-	hasQueuedMessages(queue?: "steering" | "followUp"): boolean {
+	hasQueuedMessages(queue?: QueueLane): boolean {
 		if (queue === "steering") return this.steeringQueue.hasItems();
 		if (queue === "followUp") return this.followUpQueue.hasItems();
 		return this.steeringQueue.hasItems() || this.followUpQueue.hasItems();
@@ -369,9 +421,62 @@ export class Agent {
 		return (steering.length > 0 ? steering : this.followUpQueue.peek()).map(({ message }) => message);
 	}
 
-	/** True for retained initial/selected input, excluding ordinary still-queued entries. */
+	/** List ordinary, restorable inputs in admission order for one lane. */
+	getQueuedInputs(lane: QueueLane): QueuedInput[] {
+		const queue = lane === "steering" ? this.steeringQueue : this.followUpQueue;
+		return queue.queuedInputs().map(({ id, message }) => ({ id, message }));
+	}
+
+	/** Remove one occurrence if it is still queued and restorable. */
+	removeQueuedInput(id: string): AgentMessage | undefined {
+		const input = this.retainedInputs.find((candidate) => candidate.id === id && candidate.state === "queued");
+		if (!input || input.lane === "initial") return undefined;
+		const queue = input.lane === "steering" ? this.steeringQueue : this.followUpQueue;
+		queue.remove(input);
+		this.retainedInputs = this.retainedInputs.filter((candidate) => candidate !== input);
+		if (input.lane === "steering") this.notifySteeringWaiters();
+		return input.message;
+	}
+
+	/** Snapshot the admitted correction until it is requeued, committed, or quarantined. Not restorable. */
+	getInFlightSteering(): UserMessage | undefined {
+		const active = this.steeringReservation;
+		if (
+			active &&
+			(active.input.state === "reserved" || active.input.state === "live-selected") &&
+			this.retainedInputs.includes(active.input)
+		) {
+			return cloneUserMessage(active.admitted);
+		}
+		return undefined;
+	}
+
+	/** Inspect recovery records retained here independently of queues and conversation history. */
+	getQuarantinedInputs(): QuarantinedInput[] {
+		return Array.from(this.quarantinedInputs.values(), (input) => ({
+			...input,
+			message: cloneUserMessage(input.message),
+		}));
+	}
+
+	/** Retire an occurrence after a durable recovery write or an explicit discard. */
+	removeQuarantinedInput(id: string): void {
+		this.quarantinedInputs.delete(id);
+	}
+
+	/** True for retained initial/selected inputs, excluding still-queued and reserved entries. */
 	hasUnrecordedInputs(): boolean {
-		return this.retainedInputs.some((input) => input.selected);
+		return this.retainedInputs.some(({ state }) => state === "selected" || state === "live-selected");
+	}
+
+	/** Return the exact admitted occurrence ID while its message_start or message_end event is emitted. */
+	getEmittingInputId(): string | undefined {
+		return this.emittingInput?.input.id;
+	}
+
+	/** True while the normal message lifecycle records a confirmed live correction. */
+	isEmittingLiveSteering(): boolean {
+		return this.emittingInput?.input.state === "live-selected";
 	}
 
 	/**
@@ -379,14 +484,18 @@ export class Agent {
 	 * Repeated acknowledgments and default completion cannot retire another occurrence.
 	 */
 	markInputRecorded(message: AgentMessage): void {
-		if (this.recordingInput?.message !== message) return;
-		const { input } = this.recordingInput;
-		this.retainedInputs = this.retainedInputs.filter((retained) => retained !== input);
+		if (!this.emittingInput?.isMessageEnd || this.emittingInput.message !== message) return;
+		const { input } = this.emittingInput;
+		const index = this.retainedInputs.indexOf(input);
+		if (index === -1) return;
+		this.retainedInputs.splice(index, 1);
+		if (input.state === "live-selected") this.onSteeringQueueChanged?.();
 	}
 
 	/**
 	 * Transfer all retained pending input in source-lane order, regardless of queue mode.
-	 * Includes initial and selected-but-unrecorded input. Requires a stopped run.
+	 * Includes initial and selected-but-unrecorded input. Does not transfer recovery records.
+	 * Requires a stopped run.
 	 */
 	takeQueuedMessages(): {
 		initial: AgentMessage[];
@@ -398,7 +507,9 @@ export class Agent {
 		if (this.activeRun)
 			throw new Error("Agent is already processing. Wait for completion before transferring inputs.");
 		const messagesIn = (lane: RetainedInput["lane"]) =>
-			this.retainedInputs.filter((input) => input.lane === lane).map(({ message }) => message);
+			this.retainedInputs
+				.filter((input) => input.lane === lane && (input.state === "queued" || input.state === "selected"))
+				.map(({ message }) => message);
 		const pending = {
 			initial: messagesIn("initial"),
 			steering: messagesIn("steering"),
@@ -432,7 +543,7 @@ export class Agent {
 		return this.activeRun?.promise ?? Promise.resolve();
 	}
 
-	/** Clear conversation state and queues while retaining the replayed prompt/tool baseline. */
+	/** Clear conversation state and queues, retaining the replayed prompt/tool baseline and recovery records. */
 	reset(): void {
 		if (this.activeRun) {
 			throw new Error("Agent is already processing. Wait for completion before resetting.");
@@ -475,7 +586,7 @@ export class Agent {
 		}
 
 		if (lastMessage.role === "assistant") {
-			const queuedSteering = this.steeringQueue.drain();
+			const queuedSteering = this.drainSteeringQueue();
 			if (queuedSteering.length > 0) {
 				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });
 				return;
@@ -513,16 +624,126 @@ export class Agent {
 	}
 
 	private retainInput(message: AgentMessage, lane: RetainedInput["lane"]): RetainedInput {
-		const input = { message, lane, selected: false };
+		const input: RetainedInput = {
+			id: `${this.inputIdPrefix}-${this.nextInputId++}`,
+			message,
+			lane,
+			state: "queued",
+		};
 		this.retainedInputs.push(input);
 		return input;
 	}
 
 	private selectInputs(inputs: RetainedInput[]): AgentMessage[] {
-		for (const input of inputs) input.selected = true;
+		for (const input of inputs) input.state = input.state === "reserved" ? "live-selected" : "selected";
 		const messages = inputs.map(({ message }) => message);
 		this.inputBatches.set(messages, inputs);
 		return messages;
+	}
+
+	private drainSteeringQueue(): RetainedInput[] {
+		const drained = this.steeringQueue.drain();
+		if (drained.length > 0) this.notifySteeringWaiters();
+		return drained;
+	}
+
+	private notifySteeringWaiters(): void {
+		for (const wake of this.steeringWaiters) wake();
+	}
+
+	private async reserveSteering(signal: AbortSignal): Promise<AgentSteeringReservation | undefined> {
+		const run = this.activeRun;
+		if (!run) return undefined;
+		const runSignal = run.abortController.signal;
+		while (this.activeRun === run && !signal.aborted && !runSignal.aborted) {
+			if (!this.steeringReservation) {
+				const candidate = this.steeringQueue.peekFirst();
+				const message = candidate?.message;
+				// Use the same candidate as ordinary steering. An ineligible candidate blocks this lane.
+				if (
+					candidate &&
+					message?.role === "user" &&
+					(typeof message.content === "string" ||
+						(message.content.length > 0 && message.content.every((part) => part.type === "text")))
+				) {
+					const block = candidate.liveSteeringBlock;
+					if (!block) return this.reserveInput(candidate, message, run);
+					if (!block.observed) {
+						block.observed = true;
+						run.steeringFallbacks ??= [];
+						run.steeringFallbacks.push(block.reason);
+					}
+				}
+			}
+			await new Promise<void>((resolve) => {
+				const wake = () => {
+					this.steeringWaiters.delete(wake);
+					signal.removeEventListener("abort", wake);
+					runSignal.removeEventListener("abort", wake);
+					resolve();
+				};
+				this.steeringWaiters.add(wake);
+				signal.addEventListener("abort", wake, { once: true });
+				runSignal.addEventListener("abort", wake, { once: true });
+			});
+		}
+		return undefined;
+	}
+
+	private reserveInput(input: RetainedInput, message: UserMessage, run: ActiveRun): AgentSteeringReservation {
+		// Provider preparation and message observers can rewrite their copies. Recovery retains the admitted text.
+		const admitted = cloneUserMessage(message);
+		input.state = "reserved";
+		let state: AgentSteeringReservation["state"] = "reserved";
+		let closed = false;
+		const quarantine = (disposition: QuarantinedInput["disposition"]) => {
+			this.steeringQueue.remove(input);
+			this.retainedInputs = this.retainedInputs.filter((candidate) => candidate !== input);
+			this.quarantinedInputs.set(input.id, { id: input.id, message: admitted, disposition });
+			run.quarantinedSteering = true;
+			this.onSteeringQueueChanged?.();
+		};
+		const reservation: AgentSteeringReservation = {
+			message: cloneUserMessage(admitted),
+			get state() {
+				return state;
+			},
+			reject: () => {
+				if (closed || state !== "reserved") return;
+				state = "rejected";
+				input.state = "queued";
+				this.onSteeringQueueChanged?.();
+			},
+			uncertain: () => {
+				if (closed || state !== "reserved") return;
+				state = "uncertain";
+				quarantine("unknown");
+			},
+			confirm: () => {
+				if (closed || state !== "reserved") return;
+				state = "confirmed";
+			},
+			select: () => {
+				if (closed || state !== "confirmed" || input.state !== "reserved") return [];
+				this.steeringQueue.remove(input);
+				const batch = this.selectInputs([input]);
+				batch[0] = cloneUserMessage(admitted);
+				return batch;
+			},
+			close: () => {
+				if (closed) return;
+				if (state === "reserved") reservation.uncertain();
+				else if (state === "confirmed" && this.retainedInputs.includes(input)) quarantine("confirmed");
+				closed = true;
+				if (this.steeringReservation?.reservation === reservation) {
+					this.steeringReservation = undefined;
+					this.notifySteeringWaiters();
+				}
+			},
+		};
+		this.steeringReservation = { input, admitted, reservation };
+		this.onSteeringQueueChanged?.();
+		return reservation;
 	}
 
 	private async runPromptMessages(
@@ -595,9 +816,10 @@ export class Agent {
 					skipInitialSteeringPoll = false;
 					return [];
 				}
-				return this.selectInputs(this.steeringQueue.drain());
+				return this.selectInputs(this.drainSteeringQueue());
 			},
 			getFollowUpMessages: async () => this.selectInputs(this.followUpQueue.drain()),
+			reserveSteering: (signal) => this.reserveSteering(signal),
 		};
 	}
 
@@ -611,7 +833,8 @@ export class Agent {
 		const promise = new Promise<void>((resolve) => {
 			resolvePromise = resolve;
 		});
-		this.activeRun = { promise, resolve: resolvePromise, abortController };
+		const run: ActiveRun = { promise, resolve: resolvePromise, abortController, quarantinedSteering: false };
+		this.activeRun = run;
 
 		this._state.isStreaming = true;
 		this._state.streamingMessage = undefined;
@@ -620,13 +843,14 @@ export class Agent {
 		try {
 			await executor(abortController.signal);
 		} catch (error) {
-			await this.handleRunFailure(error, abortController.signal.aborted);
+			this.steeringReservation?.reservation.close();
+			await this.handleRunFailure(error, run);
 		} finally {
 			this.finishRun();
 		}
 	}
 
-	private async handleRunFailure(error: unknown, aborted: boolean): Promise<void> {
+	private async handleRunFailure(error: unknown, run: ActiveRun): Promise<void> {
 		const failureMessage = {
 			role: "assistant",
 			content: [{ type: "text", text: "" }],
@@ -634,7 +858,8 @@ export class Agent {
 			provider: this._state.model.provider,
 			model: this._state.model.id,
 			usage: EMPTY_USAGE,
-			stopReason: aborted ? "aborted" : "error",
+			stopReason: run.abortController.signal.aborted ? "aborted" : "error",
+			...(run.quarantinedSteering && { retryDisposition: "no-replay" as const }),
 			errorMessage: error instanceof Error ? error.message : String(error),
 			timestamp: Date.now(),
 		} satisfies AgentMessage;
@@ -645,11 +870,13 @@ export class Agent {
 	}
 
 	private finishRun(): void {
+		this.steeringReservation?.reservation.close();
 		this._state.isStreaming = false;
 		this._state.streamingMessage = undefined;
 		this._state.pendingToolCalls = new Set<string>();
 		this.activeRun?.resolve();
 		this.activeRun = undefined;
+		this.notifySteeringWaiters();
 	}
 
 	/**
@@ -660,6 +887,21 @@ export class Agent {
 	 * and `finishRun()` clears runtime-owned state.
 	 */
 	private async processEvents(event: AgentEvent, source?: { messages: AgentMessage[]; index: number }): Promise<void> {
+		const run = this.activeRun;
+		if (!run) throw new Error("Agent listener invoked outside active run");
+		const signal = run.abortController.signal;
+		// Provider callbacks can poll concurrently with a loop event. Report blocked inputs on
+		// the loop's event path so listeners never run concurrently with message persistence.
+		const fallbacks = run.steeringFallbacks;
+		if (fallbacks) {
+			run.steeringFallbacks = undefined;
+			for (const reason of fallbacks) {
+				const fallback = { type: "live_steering_fallback", reason } as const;
+				for (const listener of this.listeners) await listener(fallback, signal);
+			}
+		}
+		const input = source && this.inputBatches.get(source.messages)?.[source.index];
+		let undoLiveAppend: (() => void) | undefined;
 		switch (event.type) {
 			case "message_start":
 				this._state.streamingMessage = event.message;
@@ -672,6 +914,13 @@ export class Agent {
 			case "message_end":
 				this._state.streamingMessage = undefined;
 				this._state.messages.push(event.message);
+				if (input?.state === "live-selected") {
+					undoLiveAppend = () => {
+						const messages = this._state.messages;
+						const index = messages.indexOf(event.message);
+						if (index !== -1) messages.splice(index, 1);
+					};
+				}
 				break;
 
 			case "tool_execution_start": {
@@ -699,12 +948,10 @@ export class Agent {
 				break;
 		}
 
-		const signal = this.activeRun?.abortController.signal;
-		if (!signal) {
-			throw new Error("Agent listener invoked outside active run");
-		}
-		const input = source && this.inputBatches.get(source.messages)?.[source.index];
-		this.recordingInput = event.type === "message_end" && input ? { message: event.message, input } : undefined;
+		this.emittingInput =
+			input && (event.type === "message_start" || event.type === "message_end")
+				? { message: event.message, input, isMessageEnd: event.type === "message_end" }
+				: undefined;
 		try {
 			for (const listener of this.listeners) {
 				await listener(event, signal);
@@ -712,8 +959,15 @@ export class Agent {
 			// Standalone Agents commit only after every observer succeeds. Session owners
 			// may acknowledge earlier, at their buffering boundary, even if a write fails.
 			if (event.type === "message_end") this.markInputRecorded(event.message);
+		} catch (error) {
+			if (input?.state === "live-selected" && this.steeringReservation?.input === input) {
+				// A failed append cannot leave this occurrence in the transcript or pending until settlement.
+				if (this.retainedInputs.includes(input)) undoLiveAppend?.();
+				this.steeringReservation.reservation.close();
+			}
+			throw error;
 		} finally {
-			this.recordingInput = undefined;
+			this.emittingInput = undefined;
 		}
 	}
 }

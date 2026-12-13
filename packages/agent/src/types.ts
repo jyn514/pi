@@ -5,6 +5,7 @@ import type {
 	AssistantMessageEventStream,
 	ImageContent,
 	JsonValue,
+	LiveSteeringReservation,
 	Message,
 	Model,
 	SimpleStreamOptions,
@@ -13,6 +14,7 @@ import type {
 	ToolResultMessage,
 	TranscriptContext,
 	Usage,
+	UserMessage,
 } from "@earendil-works/pi-ai";
 import type { Static } from "@earendil-works/pi-schema";
 
@@ -166,6 +168,10 @@ export type FinishTurn = (
 
 /** Replacement runtime state used by the agent loop before starting another provider request. */
 export interface AgentLoopTurnUpdate {
+	/** Preview requires durable work; close the continuation before preparing normally. */
+	declineStagedSteering?: boolean;
+	/** Close the old connection before sending from the updated transcript. */
+	fenceLiveSteering?: boolean;
 	/** Context for the next provider request. */
 	context?: AgentContext;
 	/** Messages to append before the next provider request, with normal lifecycle events. */
@@ -178,13 +184,23 @@ export interface AgentLoopTurnUpdate {
 
 /** Runtime state available immediately before a conversational provider request. */
 export interface PrepareRequestContext {
+	liveSteering?: "automatic" | "tool-results";
+	/** Unrecorded correction included in context for a tool-continuation preview. */
+	stagedSteering?: UserMessage;
 	context: AgentContext;
 	model: Model<any>;
 	thinkingLevel: ThinkingLevel;
 }
 
 /** Replacement runtime state for the provider request being prepared. */
-export type AgentRequestUpdate = Omit<AgentLoopTurnUpdate, "messages">;
+export type AgentRequestUpdate = Omit<AgentLoopTurnUpdate, "messages"> & {
+	/** Run preparation for a proposed tool continuation in the session's preview scope. */
+	withStagedSteeringPreview?: <T>(run: () => Promise<T>) => Promise<T>;
+	/** Check the staged state after request hooks, before sending tool results. */
+	canSendStagedSteering?: () => boolean | Promise<boolean>;
+	/** Check that recording the correction did not invalidate the prepared request. */
+	validateStagedSteering?: () => boolean | Promise<boolean>;
+};
 
 /**
  * Called immediately before every conversational provider request, including the first.
@@ -195,10 +211,23 @@ export type PrepareRequest = (
 	signal?: AbortSignal,
 ) => AgentRequestUpdate | void | Promise<AgentRequestUpdate | undefined> | Promise<void>;
 
-export interface PrepareNextTurnContext extends AgentTurnContext {}
+export interface PrepareNextTurnContext extends AgentTurnContext {
+	liveSteering?: "automatic" | "tool-results";
+	/** Unrecorded correction; preparation must not perform durable work using it. */
+	stagedSteering?: UserMessage;
+}
+
+/** A queue occurrence retained until its normal message append is acknowledged. */
+export interface AgentSteeringReservation extends LiveSteeringReservation {
+	readonly state: "reserved" | "rejected" | "uncertain" | "confirmed";
+	select(): AgentMessage[];
+	close(): void;
+}
 
 export interface AgentLoopConfig extends SimpleStreamOptions {
 	model: Model<any>;
+	/** Wait for the next eligible ordinary steering occurrence while a provider can accept it. */
+	reserveSteering?: (signal: AbortSignal) => Promise<AgentSteeringReservation | undefined>;
 
 	/**
 	 * Converts AgentMessage[] to LLM-compatible Message[] before each LLM call.
@@ -543,7 +572,8 @@ export interface AgentContext {
 export type AgentEvent =
 	// Agent lifecycle
 	| { type: "agent_start" }
-	| { type: "agent_end"; messages: AgentMessage[] }
+	| { type: "live_steering_fallback"; reason: string }
+	| { type: "agent_end"; messages: AgentMessage[]; noAutomaticContinuation?: true }
 	// Turn lifecycle - a turn is one assistant response + any tool calls/results
 	| { type: "turn_start" }
 	| { type: "turn_end"; message: AgentMessage; toolResults: ToolResultMessage[] }
