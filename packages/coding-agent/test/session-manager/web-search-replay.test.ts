@@ -11,7 +11,7 @@ import { convertToLlm } from "../../src/core/messages.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 
 it.each(["item events", "terminal output"] as const)(
-	"replays provider web searches from %s after reopening",
+	"replays Responses search and assistant message items from %s after reopening",
 	async (source) => {
 		const model: Model<"openai-responses"> = {
 			id: "test-model",
@@ -60,6 +60,29 @@ it.each(["item events", "terminal output"] as const)(
 			action: { type: "open_page", url: "https://example.test/paper" },
 			status: "failed",
 		} satisfies ResponseOutputItem;
+		const text = {
+			type: "message",
+			role: "assistant",
+			id: "msg_test",
+			status: "completed",
+			phase: "commentary",
+			content: [
+				{ type: "output_text", text: "Paper ", annotations: [], logprobs: [] },
+				{
+					type: "output_text",
+					text: "found.",
+					annotations: [
+						{
+							type: "url_citation",
+							url: "https://example.test/paper",
+							title: "Paper",
+							start_index: 6,
+							end_index: 12,
+						},
+					],
+				},
+			],
+		} satisfies ResponseOutputItem;
 		const local = {
 			type: "function_call",
 			id: "fc_local",
@@ -74,7 +97,7 @@ it.each(["item events", "terminal output"] as const)(
 				id: "ws_pending",
 				status: "searching",
 			} satisfies ResponseOutputItem;
-			const items = [reasoning, search, open, local, pending];
+			const items = [reasoning, search, open, text, local, pending];
 			for (const [output_index, item] of items.entries()) {
 				yield {
 					type: "response.output_item.added",
@@ -84,12 +107,16 @@ it.each(["item events", "terminal output"] as const)(
 				};
 			}
 			// The order of completion may differ from the order the items were added.
-			for (const output_index of source === "item events" ? [0, 2, 1, 3] : [0, 3]) {
+			for (const output_index of source === "item events" ? [0, 2, 1, 3, 4] : [0, 3, 4]) {
+				const item = items[output_index];
 				yield {
 					type: "response.output_item.done",
 					output_index,
 					sequence_number: sequence_number++,
-					item: items[output_index],
+					item:
+						source === "terminal output" && item.type === "message"
+							? { ...item, content: [{ type: "output_text", text: "Paper found.", annotations: [] }] }
+							: item,
 				};
 			}
 			// Codex can send an empty terminal output array.
@@ -106,7 +133,13 @@ it.each(["item events", "terminal output"] as const)(
 		const stream = new AssistantMessageEventStream();
 		await processResponsesStream(events(), assistant, stream, model);
 		expect(assistant.stopReason).toBe("toolUse");
-		expect(assistant.content.map((block) => block.type)).toEqual(["thinking", "webSearch", "webSearch", "toolCall"]);
+		expect(assistant.content.map((block) => block.type)).toEqual([
+			"thinking",
+			"webSearch",
+			"webSearch",
+			"text",
+			"toolCall",
+		]);
 
 		const dir = mkdtempSync(join(tmpdir(), "pi-web-search-replay-"));
 		try {
@@ -133,6 +166,7 @@ it.each(["item events", "terminal output"] as const)(
 				reasoning,
 				search,
 				open,
+				text,
 				local,
 				{ type: "function_call_output", call_id: "call_local", output: "local notes" },
 			]);
@@ -141,7 +175,35 @@ it.each(["item events", "terminal output"] as const)(
 				context,
 				allowedProviders,
 			);
-			expect(foreignInput.map((item) => item.type)).toEqual([undefined, "function_call", "function_call_output"]);
+			expect(foreignInput.map((item) => item.type)).toEqual([
+				undefined,
+				"message",
+				"function_call",
+				"function_call_output",
+			]);
+			const fallbackContent = [{ type: "output_text", text: "Paper found.", annotations: [] }];
+			for (const destination of [
+				{ ...model, id: "different-model" },
+				{ ...model, api: "azure-openai-responses" as const },
+			]) {
+				expect(
+					convertResponsesMessages(destination, context, allowedProviders).find((item) => item.type === "message"),
+				).toMatchObject({ content: fallbackContent });
+			}
+			expect(foreignInput[1]).toMatchObject({ content: fallbackContent });
+			const textBlock = assistant.content.find((block) => block.type === "text")!;
+			const replayText = (block: typeof textBlock) =>
+				convertResponsesMessages(
+					model,
+					normalizeContext({ messages: [{ ...assistant, content: [block] }] }),
+					allowedProviders,
+				)[0];
+			expect(replayText({ ...textBlock, text: "Edited" })).toMatchObject({
+				content: [{ type: "output_text", text: "Edited", annotations: [] }],
+			});
+			expect(
+				replayText({ type: "text", text: textBlock.text, textSignature: textBlock.textSignature }),
+			).toMatchObject({ id: text.id, phase: text.phase, content: fallbackContent });
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

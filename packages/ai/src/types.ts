@@ -1,5 +1,5 @@
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
-import type { ResponseFunctionWebSearch } from "openai/resources/responses/responses.js";
+import type { ResponseFunctionWebSearch, ResponseOutputMessage } from "openai/resources/responses/responses.js";
 import type { AnthropicOptions } from "./api/anthropic-messages.ts";
 import type { AzureOpenAIResponsesOptions } from "./api/azure-openai-responses.ts";
 import type { BedrockOptions } from "./api/bedrock-converse-stream.ts";
@@ -450,6 +450,8 @@ export interface TextContent {
 	type: "text";
 	text: string;
 	textSignature?: string; // e.g., for OpenAI responses, message metadata (legacy id string or TextSignatureV1 JSON)
+	/** Original Responses output for same-model replay when the text is unchanged. */
+	responsesItem?: ResponseOutputMessage;
 }
 
 export interface ThinkingContent {

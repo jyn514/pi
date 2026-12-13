@@ -378,6 +378,11 @@ function renderResponsesTranscript<TApi extends Api>(
 					const fallbackMessageId =
 						textBlockIndex === 0 ? `msg_pi_${msgIndex}` : `msg_pi_${msgIndex}_${textBlockIndex}`;
 					textBlockIndex++;
+					const original = textBlock.responsesItem;
+					if (isSameModel && original && textBlock.text === responsesMessageText(original)) {
+						output.push(original);
+						continue;
+					}
 					// OpenAI requires id to be max 64 characters
 					let msgId = parsedSignature?.id;
 					if (!msgId) {
@@ -546,6 +551,10 @@ type ResponsesOutputSlot =
 
 type ToolCallOutputSlot = Extract<ResponsesOutputSlot, { type: "toolCall" }>;
 
+function responsesMessageText(item: ResponseOutputMessage): string {
+	return item.content?.map((part) => (part.type === "output_text" ? part.text : part.refusal)).join("") ?? "";
+}
+
 export async function processResponsesStream<TApi extends Api>(
 	openaiStream: AsyncIterable<ResponseStreamEvent>,
 	output: AssistantMessage,
@@ -558,6 +567,7 @@ export async function processResponsesStream<TApi extends Api>(
 	// Tool calls whose output_item.done has not arrived yet.
 	const unfinishedToolCalls = new Set<ToolCall>();
 	const reasoningBlocksById = new Map<string, ThinkingContent>();
+	const finalizedTextById = new Map<string, TextContent>();
 	const applyMessagePhaseStopReason = (item: ResponseOutputItem): void => {
 		if (item.type === "message" && item.phase === "final_answer") {
 			output.stopReason = "stop";
@@ -680,9 +690,17 @@ export async function processResponsesStream<TApi extends Api>(
 		sawTerminalResponseEvent = true;
 		backfillReasoningSignatures(response.output ?? []);
 		for (const [index, item] of (response.output ?? []).entries()) {
-			if (item.type !== "web_search_call") continue;
-			const slot = getSlot(index, "webSearch");
-			if (slot?.block.item.id === item.id) slot.block.item = item;
+			if (item.type === "message") {
+				// A terminal snapshot can carry fuller output metadata than the item event.
+				const block = finalizedTextById.get(item.id);
+				if (block && block.text === responsesMessageText(item)) {
+					block.responsesItem = item;
+					block.textSignature = encodeTextSignatureV1(item.id, item.phase ?? undefined);
+				}
+			} else if (item.type === "web_search_call") {
+				const slot = getSlot(index, "webSearch");
+				if (slot?.block.item.id === item.id) slot.block.item = item;
+			}
 		}
 		appendReasoningRemovals(output, response.input_transformations);
 		if (response?.id) {
@@ -823,8 +841,10 @@ export async function processResponsesStream<TApi extends Api>(
 				});
 				outputSlots.delete(event.output_index);
 			} else if (item.type === "message" && slot?.type === "text") {
-				slot.block.text = item.content?.map((c) => (c.type === "output_text" ? c.text : c.refusal)).join("") || "";
+				slot.block.text = responsesMessageText(item);
 				slot.block.textSignature = encodeTextSignatureV1(item.id, item.phase ?? undefined);
+				slot.block.responsesItem = item;
+				finalizedTextById.set(item.id, slot.block);
 				stream.push({
 					type: "text_end",
 					contentIndex: slot.contentIndex,
