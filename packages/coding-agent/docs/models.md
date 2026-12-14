@@ -12,7 +12,9 @@ For a built-in provider, start with `/login`, then choose a model with `/model`.
 | An OpenAI-, Anthropic-, or Google-compatible endpoint | Add it to `models.json` |
 | A provider with a custom protocol or authentication flow | Build or install a provider extension |
 
-Browse the [model catalog](https://pi.dev/models) for current providers, model IDs, capabilities, context limits, and pricing. Pi starts with its bundled catalog and can overlay newer catalog data from pi.dev. Cached catalog data remains available offline; run `pi update --models` to force a refresh.
+Browse the [model catalog](https://pi.dev/models) for current providers, model IDs, capabilities, context limits, and pricing.
+Pi starts with its bundled catalog and can overlay newer catalog data from pi.dev.
+Cached catalog data remains available offline.
 
 ## Authenticate
 
@@ -33,6 +35,19 @@ Run `/thinking` to select the thinking level for the current model. Press `Ctrl+
 `Ctrl+P` cycles through available models. Use `/scoped-models` to control that cycle and save the selection, or configure model patterns through [Settings](settings.md#model-cycling).
 
 A session records model and thinking-level changes. Resuming the session restores them without changing defaults for new sessions.
+
+### If a model is missing
+
+Refresh the installed Pi's model catalog before reinstalling.
+Replace `model-id` with the ID you expect to see:
+
+```bash
+pi update --models
+pi --list-models model-id
+```
+
+This updates the local catalog cache without reinstalling Pi or changing the catalog bundled with it.
+If the model still does not appear, check that you are signed in to the right provider and that the model is available for that provider.
 
 ## Connect local models
 

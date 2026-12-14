@@ -63,11 +63,10 @@ nix run github:earendil-works/pi/stable
 
 Supports ARM64 and x86-64 on Linux and macOS. Use `nix build .` or `nix run .` to build or run your checkout.
 
-Nix builds are offline, so the bundled model data comes from a pi.dev model catalog revision pinned in `nix/model-catalog.json`. At runtime, Pi still overlays newer catalog data from pi.dev as usual. The Nix workflow replaces the pin on `main` when it no longer matches the checkout, for example after a provider is added or gains a new model type. To refresh it by hand:
-
-```bash
-npm run update:model-catalog-pin
-```
+Nix builds are offline, so the bundled model data comes from a pi.dev model catalog revision pinned in `nix/model-catalog.json`.
+If a model is missing from an existing installation, [refresh its local catalog](packages/coding-agent/docs/models.md#if-a-model-is-missing) first.
+The Nix workflow replaces the pin on `main` when it no longer matches the checkout, for example after a provider is added or gains a new model type.
+To update the catalog bundled with future builds, run `npm run update:model-catalog-pin` and rebuild.
 
 ## Packages
 
@@ -116,6 +115,12 @@ It uses the checkout's `nix/model-catalog.json`, not the latest catalog or an np
 Hydration requires network access; subsequent `build:offline` compilation uses only the acquired data.
 Failed model-data publication restores the previous data.
 If publication and rollback both fail, the original data remains in the backup directory reported by the error for manual recovery.
+
+To validate a rebase for an install that uses the pin, run `npm run hydrate:pinned-model-data` in the candidate checkout.
+Then run `npm run build:offline` and `npm run check`.
+`npm run build` regenerates model data from the catalog definitions, so it does not verify the pin.
+After moving the live checkout to the verified revision, refresh its dependencies, hydrate the pin, and rebuild there too.
+Run your usual Pi launcher with `--version` to confirm that the live checkout starts.
 
 ### Using local packages outside the monorepo
 
