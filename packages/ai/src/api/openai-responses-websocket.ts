@@ -14,7 +14,7 @@ import type {
 } from "../types.ts";
 import { EventStream } from "../utils/event-stream.ts";
 import { resolveHttpProxyUrlForTarget } from "../utils/node-http-proxy.ts";
-import { interruptedFunctionCallIds } from "./openai-responses-shared.ts";
+import { finalizedReasoningItem, interruptedFunctionCallIds } from "./openai-responses-shared.ts";
 import {
 	openAISteerInput,
 	planWebsocketContinuation,
@@ -86,7 +86,9 @@ class ResponseTurn {
 		// A nonempty terminal snapshot can enrich items. An empty snapshot can follow
 		// finalized item events on the wire and does not erase those items.
 		const output = terminal?.length
-			? terminal
+			? terminal.map((item, index) =>
+					item.type === "reasoning" ? finalizedReasoningItem(item, this.finalized.get(index)) : item,
+				)
 			: [...this.finalized.entries()].sort(([a], [b]) => a - b).map(([, item]) => item);
 		const detail = response?.incomplete_details as { reason?: unknown } | null | undefined;
 		if (response?.status !== "incomplete" || detail?.reason !== "steered") return output;

@@ -238,9 +238,11 @@ it("compares finalized call status without weakening the earlier input prefix", 
 });
 
 describe("public OpenAI Responses WebSocket", () => {
-	it.each(["steered snapshot", "empty completion"] as const)(
+	it.each(["terminal ciphertext", "item ciphertext", "empty completion"] as const)(
 		"adopts the successor after append: %s",
 		async (boundary) => {
+			const steered = boundary !== "empty completion";
+			const ciphertextInDone = boundary === "item ciphertext";
 			const onPayload = vi.fn((body: unknown) => ({
 				...(body as object),
 				tools: [{ type: "web_search" }],
@@ -274,6 +276,12 @@ describe("public OpenAI Responses WebSocket", () => {
 				id: "rs_parent",
 				summary: [{ type: "summary_text", text: "Plan first" }],
 			};
+			const doneReasoning = { ...reasoning, ...(ciphertextInDone ? { encrypted_content: "encrypted" } : {}) };
+			const terminalReasoning = {
+				...reasoning,
+				status: "completed",
+				...(!ciphertextInDone ? { encrypted_content: "encrypted" } : {}),
+			};
 			const search = {
 				type: "web_search_call",
 				id: "ws_parent",
@@ -284,7 +292,7 @@ describe("public OpenAI Responses WebSocket", () => {
 				type: "message",
 				id: "msg_parent",
 				role: "assistant",
-				phase: boundary === "empty completion" ? "final_answer" : "commentary",
+				phase: steered ? "commentary" : "final_answer",
 				status: "completed",
 				content: [
 					{ type: "output_text", text: "Original ", logprobs: [], annotations: [] },
@@ -303,11 +311,11 @@ describe("public OpenAI Responses WebSocket", () => {
 					},
 				],
 			};
-			const finalized = boundary === "empty completion" ? [search, message] : [reasoning, search, message];
+			const finalized = steered ? [doneReasoning, search, message] : [search, message];
 			for (const [output_index, item] of finalized.entries()) {
 				socket.receive({ type: "response.output_item.done", output_index, item });
 			}
-			if (boundary === "empty completion") {
+			if (!steered) {
 				socket.receive({
 					type: "response.completed",
 					response: { id: "resp_parent", status: "completed", output: [] },
@@ -319,20 +327,24 @@ describe("public OpenAI Responses WebSocket", () => {
 						id: "resp_parent",
 						status: "incomplete",
 						incomplete_details: { reason: "steered" },
-						output: [{ ...reasoning, encrypted_content: "encrypted" }, search, message],
+						output: [terminalReasoning, search, message],
 					},
 				});
 			}
 			const assistant = await original.result();
 			expect(assistant).toMatchObject({
 				stopReason: "stop",
-				...(boundary === "steered snapshot" ? { rawStopReason: "incomplete.steered" } : {}),
+				...(steered ? { rawStopReason: "incomplete.steered" } : {}),
 				content: [
-					...(boundary === "steered snapshot" ? [{ type: "thinking", thinking: "Plan first" }] : []),
+					...(steered ? [{ type: "thinking", thinking: "Plan first" }] : []),
 					{ type: "webSearch", item: search },
 					{ type: "text", text: "Original plan" },
 				],
 			});
+			if (steered) {
+				const signature = assistant.content.find((block) => block.type === "thinking")?.thinkingSignature;
+				expect(JSON.parse(signature ?? "null")).toEqual({ ...terminalReasoning, encrypted_content: "encrypted" });
+			}
 			const continuation = liveSteering.offer.mock.calls[0][0];
 			expect(continuation.kind).toBe("automatic");
 			socket.created("resp_successor", null); // The nullable field does not always carry lineage.

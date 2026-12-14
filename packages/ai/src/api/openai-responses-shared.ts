@@ -562,6 +562,22 @@ function responsesMessageText(item: ResponseOutputMessage): string {
 	return item.content?.map((part) => (part.type === "output_text" ? part.text : part.refusal)).join("") ?? "";
 }
 
+/** Replay terminal metadata with the completed item's ciphertext when available. */
+export function finalizedReasoningItem(
+	terminal: ResponseReasoningItem,
+	done: ResponseOutputItem | undefined,
+): ResponseReasoningItem {
+	if (
+		done?.type !== "reasoning" ||
+		done.id !== terminal.id ||
+		!done.encrypted_content ||
+		done.encrypted_content === terminal.encrypted_content
+	) {
+		return terminal;
+	}
+	return { ...terminal, encrypted_content: done.encrypted_content };
+}
+
 /** Either wire record can show that a function call was interrupted despite output_item.done. */
 export function interruptedFunctionCallIds(
 	doneItems: Iterable<ResponseOutputItem>,
@@ -591,7 +607,7 @@ export async function processResponsesStream<TApi extends Api>(
 	const unfinishedToolCalls = new Set<ToolCall>();
 	const deferredFunctionCalls: { slot: ToolCallOutputSlot; item: ResponseFunctionToolCall }[] = [];
 	const finalizedFileSearch = new Set<FileSearchContent>();
-	const reasoningBlocksById = new Map<string, ThinkingContent>();
+	const finalizedReasoningById = new Map<string, { block: ThinkingContent; item: ResponseReasoningItem }>();
 	const finalizedTextById = new Map<string, TextContent>();
 	const applyMessagePhaseStopReason = (item: ResponseOutputItem): void => {
 		if (item.type === "message" && item.phase === "final_answer") {
@@ -698,31 +714,17 @@ export async function processResponsesStream<TApi extends Api>(
 	const getOrCreateSlot = (outputIndex: number, item: ResponseOutputItem): ResponsesOutputSlot | undefined => {
 		return outputSlots.get(outputIndex) ?? createSlot(outputIndex, item);
 	};
-	// Azure OpenAI can omit reasoning.encrypted_content from response.output_item.done
-	// and provide it only in response.completed.response.output. Backfill the
-	// persisted reasoning signature from the terminal response to keep store:false
-	// multi-turn replay stateless. See https://github.com/earendil-works/pi/issues/6409.
-	const backfillReasoningSignatures = (responseOutput: ResponseOutputItem[]): void => {
-		for (const item of responseOutput) {
-			if (item.type !== "reasoning" || !item.encrypted_content) continue;
-			const block = reasoningBlocksById.get(item.id);
-			if (!block?.thinkingSignature) continue;
-
-			const storedItem = JSON.parse(block.thinkingSignature) as ResponseReasoningItem;
-			if (storedItem.encrypted_content) continue;
-			block.thinkingSignature = JSON.stringify({
-				...storedItem,
-				encrypted_content: item.encrypted_content,
-			});
-		}
-	};
 	const finalizeResponse = (
 		response: Extract<ResponseStreamEvent, { type: "response.completed" | "response.incomplete" }>["response"],
 	): void => {
 		sawTerminalResponseEvent = true;
-		backfillReasoningSignatures(response.output ?? []);
 		for (const [index, item] of (response.output ?? []).entries()) {
-			if (item.type === "message") {
+			if (item.type === "reasoning") {
+				// Use the same finalized item as the socket's handoff check. Azure can
+				// also provide the encrypted content only in this snapshot (#6409).
+				const done = finalizedReasoningById.get(item.id);
+				if (done) done.block.thinkingSignature = JSON.stringify(finalizedReasoningItem(item, done.item));
+			} else if (item.type === "message") {
 				// A terminal snapshot can carry fuller output metadata than the item event.
 				const block = finalizedTextById.get(item.id);
 				if (block && block.text === responsesMessageText(item)) {
@@ -904,7 +906,7 @@ export async function processResponsesStream<TApi extends Api>(
 				const contentText = item.content?.map((c) => c.text).join("\n\n") || "";
 				slot.block.thinking = summaryText || contentText || slot.block.thinking;
 				slot.block.thinkingSignature = JSON.stringify(item);
-				reasoningBlocksById.set(item.id, slot.block);
+				finalizedReasoningById.set(item.id, { block: slot.block, item });
 				stream.push({
 					type: "thinking_end",
 					contentIndex: slot.contentIndex,
