@@ -48,7 +48,7 @@ export function isMcpToolName(name: string): boolean {
 }
 
 /** The exposures a server or tool may have, as validated configs name them. */
-export const MCP_EXPOSURES = ["codemode", "deferred", "direct", "hidden"] as const;
+export const MCP_EXPOSURES = ["codemode", "deferred", "direct", "extension-only", "hidden"] as const;
 
 /**
  * - `codemode`: tools are callable from codemode scripts but not declared to the model; the

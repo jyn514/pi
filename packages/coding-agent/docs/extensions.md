@@ -2066,7 +2066,7 @@ Typical `sourceInfo` values:
 - `source: "sdk"` for tools passed via `createAgentSession({ customTools })`
 - extension source metadata for tools registered by extensions
 
-`pi.setActiveTools()` ignores unknown and `hidden` tools. Tools with `codemode` or `deferred` exposure stay callable from codemode scripts whether active or not.
+`pi.setActiveTools()` ignores unknown, `hidden`, and `extension-only` tools. Tools with `codemode` or `deferred` exposure stay callable from codemode scripts whether active or not.
 
 ### pi.registerPendingNamespace(namespace, ready) / pi.getPendingNamespaces()
 
@@ -2848,7 +2848,7 @@ The lifecycle is:
 
 1. Register every tool with `pi.registerTool()` so it appears in `pi.getAllTools()`. Register searchable tools with `defaultActive: false` so they start inactive.
 2. Keep loader tools, such as `search_tools`, active.
-3. During loader execution, call `pi.setActiveTools()` with the desired active tool names. Names must already be registered; unknown and `hidden` names are ignored.
+3. During loader execution, call `pi.setActiveTools()` with the desired active tool names. Names must already be registered; unknown, `hidden`, and `extension-only` names are ignored.
 
 Pi also ships a built-in `tool_search` tool. Register tools with `exposure: "deferred"` to make them findable by it instead of writing your own loader; see [Tool Exposure](#tool-exposure).
 
@@ -2991,7 +2991,12 @@ SDK hosts add [`createAssistantOutputExtension()`](sdk.md#assistant-output) to t
 - `model-only`: declared to the model while active, never callable. Use it for tools that orchestrate other tools or ask the user.
 - `codemode`: callable whenever registered, and listed in the `codemode` prompt section. Not declared to the model unless activated explicitly.
 - `deferred`: like `codemode`, but the `codemode` section lists only its namespace; `tool_search` can find and activate it.
+- `extension-only`: callable only through `ctx.executeExtensionTool()` in extension code. Not declared, searchable, or callable from codemode.
 - `hidden`: registered but unreachable. Re-register a tool with `exposure: "hidden"` to withdraw it, since tools cannot be unregistered.
+
+Use `ctx.executeExtensionTool(name, args, options?)` from a tool handler to invoke an `extension-only` tool. It uses the same validation, hooks, and nested-call recording as `ctx.executeTool()`. It rejects tools with any other exposure. `ctx.tools` lists only the tools reachable through `ctx.executeTool()`.
+
+This separates extension code from model-controlled tool calls; it does not isolate extensions from each other. Only load extension code and configuration you trust, and do not forward model-selected tool names to this API. A wrapper should select the private tool itself and validate arguments before forwarding them.
 
 A deferred tool can set `advertiseWhenDeferred: true` together with `promptSnippet`.
 Pi's default system prompt then lists the tool's name and snippet without sending its schema, as long as `codemode` or `tool_search` is available.

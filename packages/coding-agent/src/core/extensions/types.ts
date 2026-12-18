@@ -447,6 +447,8 @@ export interface ExtensionToolContext extends ExtensionContext {
 	 * errors come back as `isError: true`.
 	 */
 	executeTool(name: string, args: unknown, options?: ExecuteToolOptions): Promise<AgentToolCallOutcome>;
+	/** Run an `extension-only` tool through the same pipeline. Never forward a model-selected tool name here. */
+	executeExtensionTool(name: string, args: unknown, options?: ExecuteToolOptions): Promise<AgentToolCallOutcome>;
 	/** Queue assistant text for delivery after the enclosing model-issued tool call completes successfully. */
 	sendCommentary(message: string): void;
 	/**
@@ -606,7 +608,7 @@ export interface ToolRenderContext<TState = any, TArgs = any> extends Keybinding
  * `direct` and `model-only` tools are activated when they are registered; the others are not.
  * The active tool set (`getActiveTools`/`setActiveTools`) is the set declared to the model.
  */
-export type ToolExposure = "direct" | "model-only" | "codemode" | "deferred" | "hidden";
+export type ToolExposure = "direct" | "model-only" | "codemode" | "deferred" | "extension-only" | "hidden";
 
 /**
  * Hints about what a tool does, with the meaning of MCP tool annotations. They come from the tool's
@@ -2396,12 +2398,13 @@ export interface ExtensionContextActions {
 	getSystemPromptOptions?: () => BuildSystemPromptOptions;
 	/** Identifies model-issued calls when creating their tool execution contexts. */
 	isDirectToolCall?: (toolCallId: string) => boolean;
-	/** Backs `ExtensionToolContext.executeTool()`. Without it, nested calls fail. */
+	/** Backs `executeTool()` and `executeExtensionTool()`. Without it, nested calls fail. */
 	executeTool?: (
 		callerId: string,
 		name: string,
 		args: unknown,
 		options: ExecuteToolOptions,
+		access: "public" | "extension-only",
 	) => Promise<AgentToolCallOutcome>;
 	/** Backs the tool context's boundary-delivered assistant output methods. */
 	queueAssistantOutput?: (toolCallId: string, message: string, finish: boolean, signal?: AbortSignal) => void;

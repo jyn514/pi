@@ -1089,6 +1089,28 @@ export class ExtensionRunner {
 			if (!runner.queueAssistantOutputFn) throw new Error("Assistant output is not available in this context");
 			runner.queueAssistantOutputFn(toolCallId, message, finish, signal);
 		};
+		const execute =
+			(access: "public" | "extension-only") =>
+			async (name: string, args: unknown, options: ExecuteToolOptions = {}) => {
+				runner.assertActive();
+				if (!runner.executeToolFn) {
+					return {
+						toolCall: { type: "toolCall" as const, id: `${toolCallId}/0`, name, arguments: {} },
+						result: {
+							content: [{ type: "text" as const, text: "Nested tool calls are not available in this context" }],
+							details: {},
+						},
+						isError: true,
+					};
+				}
+				return runner.executeToolFn(
+					toolCallId,
+					name,
+					args,
+					{ ...options, signal: options.signal ?? signal },
+					access,
+				);
+			};
 		// createContext() returns a fresh object, so adding properties does not affect other contexts.
 		return Object.defineProperties(this.createContext() as ExtensionToolContext, {
 			isDirectToolCall: { value: this.isDirectToolCallFn?.(toolCallId) ?? false },
@@ -1100,22 +1122,8 @@ export class ExtensionRunner {
 					return runner.getCallableToolsFn();
 				},
 			},
-			executeTool: {
-				value: async (name: string, args: unknown, options: ExecuteToolOptions = {}) => {
-					runner.assertActive();
-					if (!runner.executeToolFn) {
-						return {
-							toolCall: { type: "toolCall", id: `${toolCallId}/0`, name, arguments: {} },
-							result: {
-								content: [{ type: "text", text: "Nested tool calls are not available in this context" }],
-								details: {},
-							},
-							isError: true,
-						};
-					}
-					return runner.executeToolFn(toolCallId, name, args, { ...options, signal: options.signal ?? signal });
-				},
-			},
+			executeTool: { value: execute("public") },
+			executeExtensionTool: { value: execute("extension-only") },
 		});
 	}
 

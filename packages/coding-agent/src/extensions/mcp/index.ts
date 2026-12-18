@@ -15,8 +15,9 @@
  * `api()`. The codemode tool is activated for that unless `autoEnableCodemode` is false.
  * `"deferred"` declares the tools to the model once the `tool_search` tool loads them, and
  * activates `tool_search` instead of codemode. `"exposure": "direct"` declares them to the model
- * right away, and `"hidden"` makes them unreachable. `toolExposure` overrides the exposure of
- * single tools. Servers with resources are reached through Codex's `list_mcp_resources`,
+ * right away, `"extension-only"` restricts them to extension code, and `"hidden"` makes them
+ * unreachable. `toolExposure` overrides the exposure of single tools. Servers with resources are
+ * reached through Codex's `list_mcp_resources`,
  * `list_mcp_resource_templates`, and `read_mcp_resource` tools (resources.ts).
  *
  * Every call runs through pi's tool pipeline, so `tool_call`/`tool_result` hooks and permission
@@ -128,6 +129,7 @@ const EXPOSURE_DESCRIPTIONS: Record<Exclude<McpExposure, "hidden">, string> = {
 	codemode: "called from codemode scripts, which find them with api()",
 	deferred: "not declared until tool_search loads them, then called directly; no codemode needed",
 	direct: "declared to the model like built-in tools",
+	"extension-only": "callable only through executeExtensionTool() in extension code",
 };
 
 function errorMessage(error: unknown): string {
@@ -445,13 +447,12 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				return name;
 			};
 			for (const tool of connection.tools) {
+				const exposure = getMcpToolExposure(entry.config, tool.name);
 				const definition = createMcpToolDefinition({
 					server,
 					tool,
 					name: assignName(tool.name, `${server}\0${tool.name}`),
-					exposure: isDemoted(entry, tool)
-						? "codemode"
-						: toToolExposure(getMcpToolExposure(entry.config, tool.name)),
+					exposure: isDemoted(entry, tool) ? "codemode" : toToolExposure(exposure),
 					namespace,
 					timeoutMs: connection.timeoutMs,
 					getClient: async () => {
@@ -461,8 +462,10 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 						if (!current || !isEnabled(current)) throw new Error(`MCP server "${server}" is disabled.`);
 						const client = current.connection;
 						if (!client) throw new Error(`MCP server "${server}" is still starting.`);
+						const currentExposure = getMcpToolExposure(current.entry.config, tool.name);
 						if (
-							getMcpToolExposure(current.entry.config, tool.name) === "hidden" ||
+							currentExposure === "hidden" ||
+							(currentExposure === "extension-only") !== (exposure === "extension-only") ||
 							(client.state === "connected" && !client.tools.some((offered) => offered.name === tool.name))
 						) {
 							throw new Error(`MCP tool "${server}/${tool.name}" is no longer available.`);
@@ -494,11 +497,17 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			syncResourceTools();
 		};
 
-		/** Enabled servers with resources whose exposure is not `hidden`, which the resource tools reach. */
+		/** Enabled servers with resources that the shared model-facing resource tools can reach. */
 		const serversWithResources = (): McpServer[] =>
-			servers.filter(
-				(server) => server.connection?.hasResources && isEnabled(server) && exposureOf(server.entry) !== "hidden",
-			);
+			servers.filter((server) => {
+				const exposure = exposureOf(server.entry);
+				return (
+					server.connection?.hasResources &&
+					isEnabled(server) &&
+					exposure !== "hidden" &&
+					exposure !== "extension-only"
+				);
+			});
 		const resourceServers = (): McpServerConnection[] =>
 			serversWithResources().flatMap((server) => (server.connection ? [server.connection] : []));
 

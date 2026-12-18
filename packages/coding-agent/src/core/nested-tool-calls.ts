@@ -128,15 +128,18 @@ export type NestedToolExecutionEvent =
 			parentToolCallId: string;
 	  };
 
+export type NestedToolAccess = "public" | "extension-only";
+
 export interface NestedToolCallHost {
 	/** Tools nested calls resolve against. */
-	getTools(): readonly AgentTool[];
+	getTools(access: NestedToolAccess, name: string): readonly AgentTool[];
 	/** Whether every nested call runs exclusively, as when the agent executes tool calls sequentially. */
 	isSequential(): boolean;
 	/** Run the call through the tool pipeline, with hooks that report `parentToolCallId`. */
 	runToolCall(
 		toolCall: AgentToolCall,
 		parentToolCallId: string,
+		access: NestedToolAccess,
 		signal: AbortSignal | undefined,
 		onUpdate: (partialResult: AgentToolResult<unknown>) => Promise<void>,
 	): Promise<AgentToolCallOutcome>;
@@ -178,6 +181,7 @@ export class NestedToolCallRunner {
 		name: string,
 		args: unknown,
 		options: NestedToolCallOptions = {},
+		access: NestedToolAccess = "public",
 	): Promise<AgentToolCallOutcome> {
 		let scope = this.scopes.get(callerId);
 		if (!scope) {
@@ -202,7 +206,7 @@ export class NestedToolCallRunner {
 		const exclusive =
 			!scope.holdsQueue &&
 			(this.host.isSequential() ||
-				this.host.getTools().find((tool) => tool.name === name)?.executionMode === "sequential");
+				this.host.getTools(access, name).find((tool) => tool.name === name)?.executionMode === "sequential");
 		let release: (() => void) | undefined;
 		if (exclusive) {
 			const previous = this.queueTail;
@@ -218,7 +222,7 @@ export class NestedToolCallRunner {
 		});
 		let outcome: AgentToolCallOutcome;
 		try {
-			outcome = await this.host.runToolCall(toolCall, callerId, options.signal, async (partialResult) => {
+			outcome = await this.host.runToolCall(toolCall, callerId, access, options.signal, async (partialResult) => {
 				options.onUpdate?.(partialResult);
 				await this.host.emit({
 					type: "tool_execution_update",

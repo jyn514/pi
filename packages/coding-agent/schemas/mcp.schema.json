@@ -236,6 +236,10 @@
           "description": "Declared to the model like a built-in tool."
         },
         {
+          "const": "extension-only",
+          "description": "Callable only through an extension’s executeExtensionTool() API."
+        },
+        {
           "const": "hidden",
           "description": "Registered but unreachable."
         },

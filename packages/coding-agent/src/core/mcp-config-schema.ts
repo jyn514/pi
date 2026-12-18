@@ -51,6 +51,7 @@ const EXPOSURE_DESCRIPTIONS: Readonly<Record<McpExposure, string>> = {
 	codemode: "Callable from codemode scripts, but not declared to the model (default).",
 	deferred: "Not declared to the model until tool_search loads it; then called directly.",
 	direct: "Declared to the model like a built-in tool.",
+	"extension-only": "Callable only through an extension’s executeExtensionTool() API.",
 	hidden: "Registered but unreachable.",
 };
 

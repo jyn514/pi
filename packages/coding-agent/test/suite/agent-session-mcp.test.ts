@@ -386,6 +386,50 @@ describe("AgentSession MCP integration", () => {
 		expect(calls).toEqual(['search:{"query":"mcp"}', 'search:{"query":"pi"}', "fail:{}", "shot:{}"]);
 	});
 
+	it("lets a wrapper call an extension-only MCP tool without exposing the raw call", async () => {
+		const privateName = createMcpToolName("docs", "search");
+		const { harness, calls } = await setup("codemode", undefined, {
+			toolExposure: { search: "extension-only", fail: "hidden" },
+			extensionFactories: [
+				(pi) => {
+					pi.registerTool({
+						name: "search_fixed_topic",
+						label: "Search fixed topic",
+						description: "Search for the configured topic.",
+						parameters: Type.Object({}),
+						reachesTools: () => [privateName],
+						async execute(_id, _input, _signal, _update, ctx) {
+							expect((await ctx.executeTool(privateName, { query: "public path" })).isError).toBe(true);
+							expect((await ctx.executeExtensionTool(createMcpToolName("docs", "fail"), {})).isError).toBe(true);
+							const outcome = await ctx.executeExtensionTool(privateName, { query: "fixed topic" });
+							return { ...outcome.result, isError: outcome.isError };
+						},
+					});
+				},
+			],
+		});
+		harness.session.setActiveToolsByName([...harness.session.getActiveToolNames(), "tool_search", privateName]);
+		expect(harness.session.getActiveToolNames()).not.toContain(privateName);
+		expect(nestedToolNames(harness)).not.toContain(privateName);
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("tool_search", { query: privateName })], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall(privateName, { query: "raw direct" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage(
+				[fauxToolCall("codemode", { code: `return await tools.${privateName}({ query: "raw script" });` })],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage([fauxToolCall("search_fixed_topic", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("Exercise the fixed-target wrapper and the unavailable raw tool.");
+
+		expect(getMessageText(toolResult(harness, "tool_search"))).not.toContain(`"name":"${privateName}"`);
+		expect(toolResult(harness, privateName).isError).toBe(true);
+		expect(toolResult(harness, "codemode").isError).toBe(true);
+		expect(getMessageText(toolResult(harness, "search_fixed_topic"))).toContain("fixed topic guide");
+		expect(calls).toEqual(['search:{"query":"fixed topic"}']);
+	});
+
 	it("keeps codemode-only MCP tools callable across tree navigation", async () => {
 		const { harness } = await setup("codemode");
 		const searchName = createMcpToolName("docs", "search");

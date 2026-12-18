@@ -136,7 +136,7 @@ import {
 } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
-import { NestedToolCallRunner } from "./nested-tool-calls.ts";
+import { type NestedToolAccess, NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
@@ -903,11 +903,17 @@ export class AgentSession {
 		name: string,
 		args: unknown,
 		options: ExecuteToolOptions,
+		access: NestedToolAccess,
 	): Promise<AgentToolCallOutcome> {
+		const getTools = (access: NestedToolAccess, name: string) => {
+			if (access === "public") return this._getCallableTools();
+			const tool = this._toolRegistry.get(name);
+			return tool && this._getToolExposure(name) === "extension-only" ? [tool] : [];
+		};
 		this._nestedToolCalls ??= new NestedToolCallRunner({
-			getTools: () => this._getCallableTools(),
+			getTools,
 			isSequential: () => this.agent.toolExecution === "sequential",
-			runToolCall: async (toolCall, parentId, signal, onUpdate) => {
+			runToolCall: async (toolCall, parentId, access, signal, onUpdate) => {
 				const assistantMessage = this._findLastAssistantMessage();
 				if (!assistantMessage) {
 					return Promise.resolve({
@@ -917,7 +923,7 @@ export class AgentSession {
 					});
 				}
 				const outcome = await runToolCall(toolCall, {
-					tools: this._getCallableTools(),
+					tools: getTools(access, toolCall.name),
 					assistantMessage,
 					context: { messages: this.agent.state.messages, tools: this.agent.state.tools },
 					beforeToolCall: (context) => this._beforeToolCall(context, parentId),
@@ -937,7 +943,7 @@ export class AgentSession {
 				this._emit(event);
 			},
 		});
-		return this._nestedToolCalls.execute(parentToolCallId, name, args, options);
+		return this._nestedToolCalls.execute(parentToolCallId, name, args, options, access);
 	}
 
 	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
@@ -2207,7 +2213,10 @@ export class AgentSession {
 		const kept = this.getActiveToolNames().filter((name) => requested.has(name));
 		const tools = [...new Set([...kept, ...requested])].flatMap((name) => {
 			const tool = this._toolRegistry.get(name);
-			return tool && this._getToolExposure(name) !== "hidden" && this._isActivatable(name) ? [tool] : [];
+			const exposure = this._getToolExposure(name);
+			return tool && exposure !== "hidden" && exposure !== "extension-only" && this._isActivatable(name)
+				? [tool]
+				: [];
 		});
 		const hooks = tools.flatMap((tool) => {
 			const entry = this._toolDefinitions.get(tool.name);
@@ -4767,7 +4776,8 @@ export class AgentSession {
 				getSystemPromptOptions: () => this._currentBaseSystemPromptOptions(),
 				resolveSkillCommand: (text) => this.resolveSkillCommand(text),
 				isDirectToolCall: (toolCallId) => this.agent.state.pendingToolCalls.has(toolCallId),
-				executeTool: (callerId, name, args, options) => this._executeNestedToolCall(callerId, name, args, options),
+				executeTool: (callerId, name, args, options, access) =>
+					this._executeNestedToolCall(callerId, name, args, options, access),
 				queueAssistantOutput: (toolCallId, message, finish, signal) =>
 					this._queueAssistantOutput(toolCallId, message, finish, signal),
 				getCallableTools: () => this._getCallableTools(),
