@@ -167,6 +167,7 @@ import { playArmin3d, playPiLogo3d, playRadius3d } from "./components/easter-egg
 import { ExtensionEditorComponent } from "./components/extension-editor.ts";
 import { ExtensionInputComponent } from "./components/extension-input.ts";
 import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
+import { FinishedTurnComponent } from "./components/finished-turn.ts";
 import { FooterComponent, formatTokens } from "./components/footer.ts";
 import { HistoricalEntryComponent } from "./components/historical-entry.ts";
 import { formatKeyText, keyDisplayText, keyHint, keyText, rawKeyHint } from "./components/keybinding-hints.ts";
@@ -204,6 +205,7 @@ import { TrustSelectorComponent } from "./components/trust-selector.ts";
 import { UserMessageComponent } from "./components/user-message.ts";
 import { UserMessageSelectorComponent } from "./components/user-message-selector.ts";
 import { editInExternalEditor } from "./external-editor.ts";
+import { collectFinishedTurns } from "./finished-turns.ts";
 import { refreshModelCatalogs } from "./model-catalog-refresh.ts";
 import { getModelSearchPenalty, getModelSearchText } from "./model-search.ts";
 import { ProgramResumeReporter } from "./program-resume-reporter.ts";
@@ -224,7 +226,12 @@ import {
 	theme,
 } from "./theme/theme.ts";
 import { InteractiveThemeController } from "./theme/theme-controller.ts";
-import { collectTranscriptUnits, type TranscriptUnit, transcriptUnitFragments } from "./transcript-history.ts";
+import {
+	collectTranscriptUnits,
+	type TranscriptUnit,
+	transcriptUnitFragments,
+	transcriptUnitPreview,
+} from "./transcript-history.ts";
 import { createInteractiveTui, createInteractiveTuiReference } from "./tui-renderer.ts";
 
 export { createInteractiveTui, createInteractiveTuiReference } from "./tui-renderer.ts";
@@ -597,6 +604,8 @@ export class InteractiveMode {
 	private fullscreenLayoutRoot: Component | undefined;
 	private historicalContainer = new Container();
 	private historicalUnits: TranscriptUnit[] = [];
+	private finishedTurnOwners = new WeakMap<Component, FinishedTurnComponent>();
+	private activeTurnStart?: { session: AgentSession; beforeId: string | null };
 	private readonly transcriptBindings = new Map<string, Component>();
 	private completedMessageBindings = new WeakMap<AgentMessage, Map<string, Component>>();
 	private readonly completedCustomBindings: Array<{ message: AgentMessage; component: Component }> = [];
@@ -1110,6 +1119,9 @@ export class InteractiveMode {
 		}
 		this.renderer = nextUi;
 		this.options.tuiMode = mode;
+		for (const child of this.chatContainer.children) {
+			if (child instanceof FinishedTurnComponent) child.setFoldingEnabled(mode === "fullscreen");
+		}
 		this.mountInteractiveTui(nextUi, components);
 		nextUi.invalidate();
 		nextUi.setFocus(focus);
@@ -2670,7 +2682,7 @@ export class InteractiveMode {
 
 	private setHiddenThinkingLabel(label?: string): void {
 		this.hiddenThinkingLabel = label ?? this.defaultHiddenThinkingLabel;
-		for (const child of this.chatContainer.children) {
+		for (const child of this.chatRows()) {
 			if (child instanceof AssistantMessageComponent) {
 				child.setHiddenThinkingLabel(this.hiddenThinkingLabel);
 			}
@@ -3389,6 +3401,7 @@ export class InteractiveMode {
 		this.ui.onDebug = () => this.handleDebugCommand();
 		this.defaultEditor.onAction("app.model.select", () => this.showModelSelector());
 		this.defaultEditor.onAction("app.tools.expand", () => this.toggleToolOutputExpansion());
+		this.defaultEditor.onAction("app.transcript.turns", () => this.showFinishedTurnSelector());
 		this.defaultEditor.onAction("app.thinking.toggle", () => this.toggleThinkingBlockVisibility());
 		this.defaultEditor.onAction("app.editor.external", () => void this.handleOpenExternalEditor());
 		this.defaultEditor.onAction(
@@ -3706,6 +3719,9 @@ export class InteractiveMode {
 
 		switch (event.type) {
 			case "agent_start":
+				if (this.activeTurnStart?.session !== this.session) {
+					this.activeTurnStart = { session: this.session, beforeId: this.sessionManager.getLeafId() };
+				}
 				this.pendingTools.clear();
 				// Restore main escape handler if retry handler is still active
 				// (retry success event fires later, but we need main handler now)
@@ -3981,13 +3997,17 @@ export class InteractiveMode {
 				this.ui.requestRender();
 				break;
 
-			case "agent_settled":
+			case "agent_settled": {
+				const start = this.activeTurnStart;
+				this.activeTurnStart = undefined;
+				if (!event.aborted && start?.session === this.session) this.foldSettledRun(start.beforeId);
 				// The session records deferred user bash results when the run settles; show them there too.
 				this.flushPendingBashComponents();
 				if (this.session.getPendingSteeringRecovery().length > 0) this.showSteeringRecoveryHint();
 				this.ui.requestRender();
 				await this.checkShutdownRequested();
 				break;
+			}
 
 			case "compaction_start": {
 				if (this.settingsManager.getShowTerminalProgress()) {
@@ -4397,6 +4417,12 @@ export class InteractiveMode {
 				if (chatRow === undefined) return undefined;
 				const liveRow = this.chatContainer.getChildRow(component, width);
 				if (liveRow !== undefined) return chatRow + liveRow;
+				const turn = this.finishedTurnOwners.get(component);
+				if (turn) {
+					const turnRow = this.chatContainer.getChildRow(turn, width);
+					const memberRow = turn.getSearchRow(component, width);
+					return turnRow === undefined || memberRow === undefined ? undefined : chatRow + turnRow + memberRow;
+				}
 				const historyRow = this.chatContainer.getChildRow(this.historicalContainer, width);
 				const unitRow = this.historicalContainer.getChildRow(component, width);
 				return historyRow === undefined || unitRow === undefined ? undefined : chatRow + historyRow + unitRow;
@@ -4514,6 +4540,7 @@ export class InteractiveMode {
 	private rebuildTranscript(): void {
 		this.closeTranscriptSearch();
 		this.chatContainer.clear();
+		this.finishedTurnOwners = new WeakMap();
 		this.transcriptBindings.clear();
 		this.completedMessageBindings = new WeakMap();
 		this.completedCustomBindings.length = 0;
@@ -4526,7 +4553,116 @@ export class InteractiveMode {
 		this.rebuildHistoricalPrefix();
 		let cutoff = -1;
 		for (let i = 0; i < branch.length; i++) if (branch[i].type === "compaction") cutoff = i;
-		this.renderSessionEntries(branch.slice(Math.max(0, cutoff)), { updateFooter: true });
+		const recent = branch.slice(Math.max(0, cutoff));
+		this.renderSessionEntries(recent, { updateFooter: true });
+		const start = this.activeTurnStart;
+		const finished =
+			start?.session === this.session
+				? recent.slice(0, recent.findIndex((entry) => entry.id === start.beforeId) + 1)
+				: recent;
+		this.foldFinishedTurns(finished);
+	}
+
+	private foldSettledRun(beforeId: string | null): void {
+		const entries: SessionEntry[] = [];
+		let id = this.sessionManager.getLeafId();
+		while (id && id !== beforeId) {
+			const entry = this.sessionManager.getEntry(id);
+			if (!entry) return;
+			entries.push(entry);
+			id = entry.parentId;
+		}
+		if (id === beforeId) this.foldFinishedTurns(entries.reverse());
+	}
+
+	private foldFinishedTurns(entries: readonly SessionEntry[]): void {
+		const turns = collectFinishedTurns(collectTranscriptUnits(entries));
+		if (!turns.length) return;
+		const children = this.chatContainer.children;
+		const positions = new Map(children.map((child, index) => [child, index]));
+		const componentFor = (unit: TranscriptUnit): Component | undefined => {
+			if (unit.kind !== "message" && unit.kind !== "tool") return undefined;
+			return (
+				this.transcriptBindings.get(unit.id) ??
+				this.completedMessageBindings.get(unit.message)?.get(unit.kind === "tool" ? `tool:${unit.part}` : "message")
+			);
+		};
+		// Replace ranges from the end so earlier positions stay valid. Keep notices and other unrelated rows in order.
+		for (const turn of turns.reverse()) {
+			const final = componentFor(turn.final);
+			const finalPosition = final && positions.get(final);
+			if (finalPosition === undefined) continue;
+			const work = new Set<Component>();
+			let first = finalPosition;
+			let last = -1;
+			for (const unit of turn.work) {
+				const row = componentFor(unit);
+				const position = row && positions.get(row);
+				if (!row || position === undefined || position >= finalPosition) continue;
+				first = Math.min(first, position);
+				last = Math.max(last, position);
+				work.add(row);
+			}
+			if (!work.size) continue;
+			const rows = children.slice(first, last + 1);
+			const fold = new FinishedTurnComponent(
+				turn.label,
+				transcriptUnitPreview(turn.prompt).replace(/\s+/g, " "),
+				rows,
+				work,
+				this.ui.mode === "fullscreen",
+				() => this.toggleFinishedTurn(fold),
+			);
+			children.splice(first, rows.length, fold);
+			for (const row of rows) this.finishedTurnOwners.set(row, fold);
+		}
+		if (this.renderer instanceof TuiAltScreen) this.renderer.resetTextSelection();
+		this.ui.requestRender();
+	}
+
+	private *chatRows(): IterableIterator<Component> {
+		for (const child of this.chatContainer.children) {
+			if (child instanceof FinishedTurnComponent) yield* child.rows;
+			else yield child;
+		}
+	}
+
+	private toggleFinishedTurn(turn: FinishedTurnComponent): void {
+		const viewport = this.transcriptScrollView;
+		if (!(this.renderer instanceof TuiAltScreen) || !viewport) return;
+		const width = viewport.getContentWidth(this.ui.terminal.columns);
+		const chatRow = this.documentContainer.getChildRow(this.chatContainer, width);
+		const turnRow = this.chatContainer.getChildRow(turn, width);
+		if (chatRow === undefined || turnRow === undefined) return;
+		turn.toggle();
+		this.renderer.resetTextSelection();
+		viewport.scrollTo(chatRow + turnRow, { disableFollow: true });
+		this.ui.requestRender();
+	}
+
+	private showFinishedTurnSelector(): void {
+		if (!(this.renderer instanceof TuiAltScreen)) return;
+		const turns = this.chatContainer.children.filter((child) => child instanceof FinishedTurnComponent).reverse();
+		if (!turns.length) return;
+		const choices = new Map(
+			turns.map((turn, i) => [
+				`${turns.length - i}. ${turn.isOpen ? "Close" : "Open"} · ${turn.prompt} · ${turn.label}`,
+				turn,
+			]),
+		);
+		this.showSelector((done) => {
+			const selector = new ExtensionSelectorComponent(
+				"Finished turns",
+				[...choices.keys()],
+				(choice) => {
+					const turn = choices.get(choice);
+					done();
+					if (turn) this.toggleFinishedTurn(turn);
+				},
+				done,
+			);
+			return { component: selector, focus: selector };
+		});
 	}
 
 	private renderSessionItems(
@@ -5207,11 +5343,13 @@ export class InteractiveMode {
 			activeHeader.setExpanded(expanded);
 		}
 		// Older entries open individually; toggling all of them would construct the entire compacted history.
-		for (const container of [this.loadedResourcesContainer, this.chatContainer, this.pendingMessagesContainer]) {
-			for (const child of container.children) {
-				if (isExpandable(child)) {
-					child.setExpanded(expanded);
-				}
+		for (const rows of [
+			this.loadedResourcesContainer.children,
+			this.chatRows(),
+			this.pendingMessagesContainer.children,
+		]) {
+			for (const child of rows) {
+				if (isExpandable(child)) child.setExpanded(expanded);
 			}
 		}
 		this.showStatus(`Tool output: ${expanded ? "expanded" : "collapsed"}`);
@@ -5220,7 +5358,7 @@ export class InteractiveMode {
 	/** Update rendered assistant messages without rebuilding live tool components. */
 	private updateThinkingBlockVisibility(): void {
 		this.rebuildHistoricalPrefix();
-		for (const child of this.chatContainer.children) {
+		for (const child of this.chatRows()) {
 			if (child instanceof AssistantMessageComponent) {
 				child.setHideThinkingBlock(this.hideThinkingBlock);
 			}
@@ -5232,8 +5370,8 @@ export class InteractiveMode {
 		this.settingsManager.setOutputPadY(padding);
 		this.outputPadY = padding;
 		this.rebuildHistoricalPrefix();
-		for (const container of [this.chatContainer, this.pendingMessagesContainer]) {
-			for (const child of container.children) {
+		for (const rows of [this.chatRows(), this.pendingMessagesContainer.children]) {
+			for (const child of rows) {
 				if (child instanceof Spacer) child.setLines(padding);
 				else if ("setOutputPadY" in child && typeof child.setOutputPadY === "function")
 					child.setOutputPadY(padding);
@@ -5642,7 +5780,7 @@ export class InteractiveMode {
 					onShowImagesChange: (enabled) => {
 						this.settingsManager.setShowImages(enabled);
 						this.rebuildHistoricalPrefix();
-						for (const child of this.chatContainer.children) {
+						for (const child of this.chatRows()) {
 							if (child instanceof ToolExecutionComponent) {
 								child.setShowImages(enabled);
 							}
@@ -5651,7 +5789,7 @@ export class InteractiveMode {
 					onImageWidthCellsChange: (width) => {
 						this.settingsManager.setImageWidthCells(width);
 						this.rebuildHistoricalPrefix();
-						for (const child of this.chatContainer.children) {
+						for (const child of this.chatRows()) {
 							if (child instanceof ToolExecutionComponent) {
 								child.setImageWidthCells(width);
 							}
@@ -5761,8 +5899,8 @@ export class InteractiveMode {
 						this.settingsManager.setOutputPad(padding);
 						this.outputPad = padding;
 						this.rebuildHistoricalPrefix();
-						for (const container of [this.chatContainer, this.pendingMessagesContainer]) {
-							for (const child of container.children) {
+						for (const rows of [this.chatRows(), this.pendingMessagesContainer.children]) {
+							for (const child of rows) {
 								if ("setOutputPad" in child && typeof child.setOutputPad === "function") {
 									child.setOutputPad(padding);
 								}
@@ -7598,6 +7736,7 @@ export class InteractiveMode {
 		const cycleModelForward = this.getAppKeyDisplay("app.model.cycleForward");
 		const selectModel = this.getAppKeyDisplay("app.model.select");
 		const expandTools = this.getAppKeyDisplay("app.tools.expand");
+		const finishedTurns = this.getAppKeyDisplay("app.transcript.turns");
 		const toggleThinking = this.getAppKeyDisplay("app.thinking.toggle");
 		const externalEditor = this.getAppKeyDisplay("app.editor.external");
 		const cycleModelBackward = this.getAppKeyDisplay("app.model.cycleBackward");
@@ -7645,6 +7784,7 @@ export class InteractiveMode {
 | \`${cycleModelForward}\` / \`${cycleModelBackward}\` | Cycle models |
 | \`${selectModel}\` | Open model selector |
 | \`${expandTools}\` | Toggle tool output expansion |
+| \`${finishedTurns}\` | Open or close finished turn details (fullscreen) |
 | \`${toggleThinking}\` | Toggle thinking block visibility |
 | \`${externalEditor}\` | Edit message in external editor |
 | \`${copyMessage}\` | Copy selection or last assistant message |

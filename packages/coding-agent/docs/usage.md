@@ -21,6 +21,11 @@ To include files or images:
 ## Follow Pi's work
 
 Pi shows each tool call and result while it works.
+In fullscreen mode, a turn that finishes with an answer folds intermediate work under a `Worked for …` row that counts the folded tool calls.
+Failed tool calls, the final answer, and transcript notices stay visible.
+Interrupted turns and turns without successful tool calls stay open.
+Click the row to open or close that turn, or press `Alt+O` to pick a finished turn with the keyboard.
+`Ctrl+O` controls how much output the individual tools show once the turn is open.
 Transcript entries show a local `HH:mm` clock at the top right on the first entry and whenever the minute changes.
 Resumed sessions use the recorded times.
 Clocks keep the component's background, use contrasting black or white text on grey panels, and do not inherit message text styling.
@@ -46,8 +51,7 @@ Thinking-only assistant headings preview the opening line of their reasoning.
 Tool headings include a short preview when the call has a string `file_path`, `path`, or `command` argument.
 Other tool calls show only their name until opened.
 Extensions can supply a [compact historical renderer](extensions.md#ui-and-modes) for displayed custom messages, such as a subagent's name and completion status.
-The latest compaction summary and later messages use the normal view.
-Without a compaction, the normal view is unchanged.
+The latest compaction summary and later messages use the normal view, including finished-turn folding in fullscreen mode.
 This does not change what is sent to the model.
 
 Click an older heading in fullscreen mode to open it.
@@ -64,6 +68,7 @@ Both modes share the same transcript; regular mode uses terminal scrollback, and
 Fullscreen transcript search searches original completed text across the selected branch, including thinking,
 tool argument values (such as write contents and edit replacements), textual results, summaries, and displayed custom messages.
 It searches literal fragments rather than formatted screen rows.
+A match in a folded turn points to its heading until you open it.
 A hit goes to its message or tool heading and shows an excerpt without opening older bodies or highlighting formatted body text.
 
 Search captures a fixed snapshot on the first nonempty query.

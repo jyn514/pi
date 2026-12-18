@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { FullscreenExitOutput, TuiMode } from "../src/core/settings-manager.ts";
+import { FinishedTurnComponent } from "../src/modes/interactive/components/finished-turn.ts";
 import {
 	BranchSummaryStatusIndicator,
 	CompactionStatusIndicator,
@@ -116,11 +117,17 @@ describe("createInteractiveTui", () => {
 			logDirectory: "/tmp",
 			terminal,
 		});
+		initTheme("dark");
+		const chatContainer = new Container();
+		const work = new Text("Turn tool details", 0, 0);
+		chatContainer.addChild(
+			new FinishedTurnComponent("Worked for 1s", "Prompt", [work], new Set([work]), false, () => {}),
+		);
 		let stableUi: TUI;
 		const invalidatedModes: TuiMode[] = [];
 		const component: Component & { focused: boolean } = {
 			focused: false,
-			render: () => ["content"],
+			render: (width) => chatContainer.render(width),
 			invalidate: () => invalidatedModes.push(stableUi.mode),
 		};
 		renderer.addChild(component);
@@ -137,6 +144,7 @@ describe("createInteractiveTui", () => {
 			};
 			renderer: ReturnType<typeof createInteractiveTui>;
 			ui: TUI;
+			chatContainer: Container;
 			fullscreenLayoutRoot: Component;
 			options: { tuiMode?: TuiMode };
 			themeController: { rebindTui: () => void };
@@ -150,6 +158,7 @@ describe("createInteractiveTui", () => {
 			},
 			renderer,
 			ui: undefined as unknown as TUI,
+			chatContainer,
 			fullscreenLayoutRoot: component,
 			options: { tuiMode: "regular" as TuiMode },
 			themeController: { rebindTui: () => {} },
@@ -164,8 +173,11 @@ describe("createInteractiveTui", () => {
 
 		renderer.start();
 		await terminal.waitForRender();
+		expect(terminal.getViewport().join("\n")).toContain("Turn tool details");
 		expect(switchTuiMode.call(context, "fullscreen", false)).toBe(true);
 		await terminal.waitForRender();
+		expect(terminal.getViewport().join("\n")).toContain("Worked for 1s");
+		expect(terminal.getViewport().join("\n")).not.toContain("Turn tool details");
 
 		expect(stableUi.mode).toBe("fullscreen");
 		expect(context.renderer.children).toEqual([component]);
