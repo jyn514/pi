@@ -11,6 +11,7 @@ import { Box } from "../src/components/box.ts";
 import { Editor } from "../src/components/editor.ts";
 import { HStack } from "../src/components/h-stack.ts";
 import { Image } from "../src/components/image.ts";
+import { Markdown } from "../src/components/markdown.ts";
 import { MouseRegion } from "../src/components/mouse-region.ts";
 import { ScrollView } from "../src/components/scroll-view.ts";
 import { SelectList } from "../src/components/select-list.ts";
@@ -27,7 +28,7 @@ import {
 import { Container, CURSOR_MARKER, renderFakeCursor, type TuiMouseEvent } from "../src/tui.ts";
 import { TuiAltScreen } from "../src/tui-alt-screen.ts";
 import { stripTerminalSequences, visibleWidth } from "../src/utils.ts";
-import { defaultEditorTheme } from "./test-themes.ts";
+import { defaultEditorTheme, defaultMarkdownTheme } from "./test-themes.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
@@ -1612,6 +1613,149 @@ describe("TuiAltScreen", () => {
 		assert.ok(terminal.getViewport().some((line) => line.includes("Copied!")));
 
 		tui.stop();
+	});
+
+	for (const example of [
+		{
+			name: "a word-wrapped paragraph",
+			markdown: "alpha beta gamma delta",
+			rows: [" alpha beta", " gamma delta"],
+			start: [2, 1],
+			end: [12, 2],
+			copied: "alpha beta gamma delta",
+		},
+		{
+			name: "a partially selected word wrap",
+			markdown: "alpha beta gamma delta",
+			rows: [" alpha beta", " gamma delta"],
+			start: [8, 1],
+			end: [6, 2],
+			copied: "beta gamma",
+		},
+		{
+			name: "a split long token",
+			markdown: "abcdefghijklmnopqrstuv",
+			rows: [" abcdefghijkl", " mnopqrstuv"],
+			start: [2, 1],
+			end: [11, 2],
+			copied: "abcdefghijklmnopqrstuv",
+		},
+		{
+			name: "a wrapped list item",
+			markdown: "- alpha beta gamma delta",
+			rows: [" - alpha beta", "   gamma", "   delta"],
+			start: [2, 1],
+			end: [8, 3],
+			copied: "- alpha beta gamma delta",
+		},
+		{
+			name: "a wrapped quote",
+			markdown: "> alpha beta gamma delta",
+			rows: [" │ alpha beta", " │ gamma", " │ delta"],
+			start: [2, 1],
+			end: [8, 3],
+			copied: "│ alpha beta gamma delta",
+		},
+		{
+			name: "a wrapped code line followed by a hard code line",
+			markdown: "```\nabcdefghijklmnopqrstuv\nnext\n```",
+			rows: [" ```", "", " abcdefghijkl", " mnopqrstuv", "   next", " ```"],
+			start: [2, 3],
+			end: [7, 5],
+			copied: "abcdefghijklmnopqrstuv\n  next",
+		},
+		{
+			name: "a paragraph break",
+			markdown: "alpha beta\n\ngamma delta",
+			rows: [" alpha beta", "", " gamma delta"],
+			start: [2, 1],
+			end: [12, 3],
+			copied: "alpha beta\n\ngamma delta",
+		},
+		{
+			name: "code block lines",
+			markdown: "```\nalpha\nbeta\n```",
+			rows: [" ```", "   alpha", "   beta", " ```"],
+			start: [4, 2],
+			end: [7, 3],
+			copied: "alpha\n  beta",
+		},
+	]) {
+		it(`copies ${example.name} from the fullscreen transcript`, async () => {
+			const terminal = new RecordingTerminal(14, 8);
+			const copied: string[] = [];
+			const tui = new TuiAltScreen(terminal, undefined, undefined, {
+				copySelection: async (text) => {
+					copied.push(text);
+					return true;
+				},
+			});
+			const transcript = new ScrollView(new Markdown(example.markdown, 1, 0, defaultMarkdownTheme), {
+				follow: "end",
+				primary: true,
+			});
+			tui.setLayoutRoot(
+				new VStack([
+					{ component: transcript, basis: 0, grow: 1, minSize: 1 },
+					{ component: new Text("editor", 0, 0), basis: 1 },
+				]),
+			);
+			tui.start();
+			try {
+				await terminal.waitForRender();
+				assert.deepStrictEqual(
+					terminal
+						.getViewport()
+						.slice(0, example.rows.length)
+						.map((row) => row.trimEnd()),
+					example.rows,
+				);
+				terminal.sendInput(`\x1b[<0;${example.start[0]};${example.start[1]}M`);
+				terminal.sendInput(`\x1b[<32;${example.end[0]};${example.end[1]}M`);
+				terminal.sendInput(`\x1b[<0;${example.end[0]};${example.end[1]}m`);
+				await terminal.waitForRender();
+				assert.deepStrictEqual(copied, [example.copied]);
+			} finally {
+				tui.stop();
+			}
+			assert.ok(
+				terminal.events.every((event) => event.type !== "write" || !event.data.includes("\x1b_pi:w")),
+				"soft-wrap metadata must not reach the terminal, including on exit",
+			);
+		});
+	}
+
+	it("copies side-by-side wrapped panels as separate screen rows", async () => {
+		const terminal = new RecordingTerminal(20, 3);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, undefined, undefined, {
+			copySelection: async (text) => {
+				copied.push(text);
+				return true;
+			},
+		});
+		tui.setLayoutRoot(
+			new ScrollView(
+				new HStack([
+					{ component: new Text("alpha beta gamma", 0, 0), basis: 10 },
+					{ component: new Text("one two three", 0, 0), basis: 10 },
+				]),
+				{ primary: true },
+			),
+		);
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			assert.deepStrictEqual(terminal.getViewport().slice(0, 2), ["alpha betaone two   ", "gamma     three     "]);
+			terminal.sendInput("\x1b[<0;1;1M");
+			terminal.sendInput("\x1b[<32;15;2M");
+			terminal.sendInput("\x1b[<0;15;2m");
+			await terminal.waitForRender();
+			assert.deepStrictEqual(copied, ["alpha betaone two\ngamma     three"]);
+		} finally {
+			tui.stop();
+		}
+		assert.ok(terminal.events.every((event) => event.type !== "write" || !event.data.includes("\x1b_pi:w")));
 	});
 
 	it("keeps the selection highlight after a fake cursor cell", async () => {

@@ -1059,16 +1059,73 @@ export function wrapTextWithAnsi(text: string, width: number): string[] {
 	return Array.from(wrapTextWithAnsiLines(text, width));
 }
 
+/** A soft-wrap marker and the whitespace removed at that break. */
+export const WRAP_CONTINUATION_MARKER = /\x1b_pi:w([^\S\r\n]*)\x07/;
+
+/** Remove all soft-wrap metadata before writing a line to the terminal. */
+export function stripWrapContinuationMarkers(line: string): string {
+	if (!line.includes("\x1b_pi:w")) return line;
+	return line.replace(/\x1b_pi:w[^\S\r\n]*\x07/g, "");
+}
+
+function trailingVisibleWhitespace(line: string): string {
+	return stripTerminalSequences(line).match(/\s*$/)![0];
+}
+
+const COPY_EXCLUDED_START = "\x1b]pi:n\x07";
+const COPY_EXCLUDED_END = "\x1b]pi:/n\x07";
+
+/** Mark a single-line decoration as visible but excluded from fullscreen scroll-view selection copy. */
+export function excludeFromSelectionCopy(text: string): string {
+	return COPY_EXCLUDED_START + text + COPY_EXCLUDED_END;
+}
+
+/** Copy a range of displayed columns, omitting any decorations within it. */
+export function sliceSelectionText(line: string, start: number, end: number): string {
+	let text = "";
+	let offset = 0;
+	if (line.includes(COPY_EXCLUDED_START)) {
+		// A renderer may clip the end marker with the rest of the decoration.
+		for (const span of line.matchAll(/\x1b\]pi:n\x07(.*?)(?:\x1b\]pi:\/n\x07|$)/g)) {
+			const before = line.slice(offset, span.index);
+			const beforeWidth = visibleWidth(before);
+			text += sliceByColumn(before, start, Math.min(end, beforeWidth) - start, true);
+			const skippedWidth = beforeWidth + visibleWidth(span[1]!);
+			start = Math.max(0, start - skippedWidth);
+			end -= skippedWidth;
+			if (end <= 0) return stripTerminalSequences(text);
+			offset = span.index + span[0].length;
+		}
+	}
+	return stripTerminalSequences(text + sliceByColumn(line.slice(offset), start, end - start, true));
+}
+
+/** Drop internal copy annotations without changing the displayed text. */
+export function stripCopyMetadata(line: string): string {
+	const withoutWraps = stripWrapContinuationMarkers(line);
+	if (!withoutWraps.includes("\x1b]pi:")) return withoutWraps;
+	return withoutWraps.replace(/\x1b\]pi:\/?n\x07/g, "");
+}
+
+/** Wrap like wrapTextWithAnsi, marking soft continuations for copy reconstruction. */
+export function wrapTextWithAnsiForCopy(text: string, width: number): string[] {
+	return Array.from(wrapLines(text, width, true));
+}
+
 /** Yield wrapped lines without retaining the complete output, preserving ANSI state across newlines. */
 export function* wrapTextWithAnsiLines(text: string, width: number): Generator<string> {
+	yield* wrapLines(text, width, false);
+}
+
+function* wrapLines(text: string, width: number, markContinuations: boolean): Generator<string> {
 	const tracker = new AnsiCodeTracker();
 	for (const inputLine of text.split(/\r\n|\r|\n/)) {
-		yield* wrapSingleLine(tracker.getActiveCodes() + inputLine, width);
+		yield* wrapSingleLine(tracker.getActiveCodes() + inputLine, width, markContinuations);
 		updateTrackerFromText(inputLine, tracker);
 	}
 }
 
-function* wrapSingleLine(line: string, width: number): Generator<string> {
+function* wrapSingleLine(line: string, width: number, markContinuations: boolean): Generator<string> {
 	if (!line || visibleWidth(line) <= width) {
 		yield line;
 		return;
@@ -1080,6 +1137,9 @@ function* wrapSingleLine(line: string, width: number): Generator<string> {
 
 	let currentLine = "";
 	let currentVisibleLength = 0;
+	let separator = "";
+	const output = (wrappedLine: string): string =>
+		markContinuations && emitted ? `\x1b_pi:w${separator}\x07${wrappedLine}` : wrappedLine;
 
 	for (const token of tokens) {
 		const tokenVisibleLength = visibleWidth(token);
@@ -1089,14 +1149,16 @@ function* wrapSingleLine(line: string, width: number): Generator<string> {
 		if (tokenVisibleLength > width && !isWhitespace) {
 			if (currentLine) {
 				// Trim before adding the reset, which would otherwise block the final trimEnd()
+				const dropped = markContinuations ? trailingVisibleWhitespace(currentLine) : "";
 				currentLine = currentLine.trimEnd();
 				// Add specific reset for underline only (preserves background)
 				const lineEndReset = tracker.getLineEndReset();
 				if (lineEndReset) {
 					currentLine += lineEndReset;
 				}
-				yield currentLine.trimEnd();
+				yield output(currentLine.trimEnd());
 				emitted = true;
+				separator = dropped;
 				currentLine = "";
 				currentVisibleLength = 0;
 			}
@@ -1105,8 +1167,10 @@ function* wrapSingleLine(line: string, width: number): Generator<string> {
 			let lastLine: string | undefined;
 			for (const brokenLine of breakLongWord(token, width, tracker)) {
 				if (lastLine !== undefined) {
-					yield lastLine.trimEnd();
+					const dropped = markContinuations ? trailingVisibleWhitespace(lastLine) : "";
+					yield output(lastLine.trimEnd());
 					emitted = true;
+					separator = dropped;
 				}
 				lastLine = brokenLine;
 			}
@@ -1121,7 +1185,9 @@ function* wrapSingleLine(line: string, width: number): Generator<string> {
 		if (totalNeeded > width && currentVisibleLength > 0) {
 			// Trim trailing whitespace, then add underline reset (not full reset, to preserve background)
 			let lineToWrap = currentLine.trimEnd();
+			let dropped = markContinuations ? trailingVisibleWhitespace(currentLine) : "";
 			if (isWhitespace) {
+				if (markContinuations) dropped += stripTerminalSequences(token);
 				// The dropped space may carry codes (e.g. closing a styled word). Keep them on the wrapped line so
 				// the style ends there and is not re-opened on the next line.
 				lineToWrap += extractAnsiCodes(token);
@@ -1131,8 +1197,9 @@ function* wrapSingleLine(line: string, width: number): Generator<string> {
 			if (lineEndReset) {
 				lineToWrap += lineEndReset;
 			}
-			yield lineToWrap.trimEnd();
+			yield output(lineToWrap.trimEnd());
 			emitted = true;
+			separator = dropped;
 			if (isWhitespace) {
 				// Don't start new line with whitespace
 				currentLine = tracker.getActiveCodes();
@@ -1156,7 +1223,7 @@ function* wrapSingleLine(line: string, width: number): Generator<string> {
 
 	if (currentLine || !emitted) {
 		// Trailing whitespace can exceed the width; leave final-line ANSI state to the caller.
-		yield currentLine.trimEnd();
+		yield output(currentLine.trimEnd());
 	}
 }
 

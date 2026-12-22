@@ -196,6 +196,7 @@ export { TuiAltScreen, type TuiAltScreenOptions } from "./tui-alt-screen.ts";
 export { TuiMainScreen, type TuiMainScreenRenderState } from "./tui-main-screen.ts";
 // Utilities
 export {
+	excludeFromSelectionCopy,
 	getActiveBackgroundAnsi,
 	getBackgroundAtColumn,
 	getOsc8LinkAtColumn,

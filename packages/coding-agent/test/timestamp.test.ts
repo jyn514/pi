@@ -1,4 +1,13 @@
-import { type Component, rgbColor, Text, TuiMainScreen, visibleWidth } from "@earendil-works/pi-tui";
+import {
+	type Component,
+	rgbColor,
+	ScrollView,
+	stripTerminalSequences,
+	Text,
+	TuiAltScreen,
+	TuiMainScreen,
+	visibleWidth,
+} from "@earendil-works/pi-tui";
 import xterm from "@xterm/headless";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
@@ -39,6 +48,43 @@ beforeAll(() => initTheme("dark"));
 afterEach(() => initTheme("dark"));
 
 describe("transcript timestamps", () => {
+	it("omits the visible clock when drag-copying wrapped message text", async () => {
+		const terminal = new VirtualTerminal(30, 4);
+		const copied: string[] = [];
+		const ui = new TuiAltScreen(terminal, undefined, undefined, {
+			copySelection: async (value) => {
+				copied.push(value);
+				return true;
+			},
+		});
+		const message = "at 09:07 alpha beta gamma delta";
+		const group = new TimestampGroupComponent();
+		group.addChild(clock(timestamp, message));
+		ui.setLayoutRoot(new ScrollView(group, { primary: true }));
+		ui.start();
+		try {
+			await terminal.waitForRender();
+			const rows = terminal.getViewport();
+			expect(rows[0]).toMatch(/^at 09:07 .*09:07$/);
+			expect(rows[1]).toContain("delta");
+			const clockColumn = rows[0].lastIndexOf("09:07") + 1;
+			terminal.sendInput(`\x1b[<0;${clockColumn};1M`);
+			terminal.sendInput(`\x1b[<32;${clockColumn + 4};1M`);
+			terminal.sendInput(`\x1b[<0;${clockColumn + 4};1m`);
+			await terminal.waitForRender();
+			expect(copied).toEqual([]);
+
+			const endColumn = rows[1].indexOf("delta") + "delta".length;
+			terminal.sendInput("\x1b[<0;1;1M");
+			terminal.sendInput(`\x1b[<32;${endColumn};2M`);
+			terminal.sendInput(`\x1b[<0;${endColumn};2m`);
+			await terminal.waitForRender();
+			expect(copied).toEqual([message]);
+		} finally {
+			ui.stop();
+		}
+	});
+
 	it("shows only consecutive minute changes on every render, including after resize", () => {
 		const group = new TimestampGroupComponent();
 		const start = new Date(2026, 0, 2, 9, 7).getTime();
@@ -134,7 +180,7 @@ describe("transcript timestamps", () => {
 	it("wraps content without losing text, and hides the clock when both cannot fit", () => {
 		const component = new TimestampComponent(timestamp);
 		component.addChild(new Text("abcdefghijklmnop", 0, 0));
-		const lines = component.render(12).map(stripAnsi);
+		const lines = component.render(12).map(stripTerminalSequences);
 		expect(lines[0]).toMatch(/^abcdef 09:07$/);
 		expect(
 			lines

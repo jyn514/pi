@@ -9,6 +9,7 @@ import { Markdown, type MarkdownTheme } from "../src/components/markdown.ts";
 import { resetCapabilitiesCache, setCapabilities } from "../src/terminal-image.ts";
 import type { Component, TUI } from "../src/tui.ts";
 import { TuiMainScreen } from "../src/tui-main-screen.ts";
+import { stripCopyMetadata } from "../src/utils.ts";
 import { defaultMarkdownTheme } from "./test-themes.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
@@ -26,7 +27,8 @@ function getCell(terminal: VirtualTerminal, row: number, col: number) {
 }
 
 function stripAnsi(line: string): string {
-	return line.replace(/\x1b\[[0-9;]*m/g, "");
+	// Keep OSC 8 links available for assertions while ignoring styling and internal copy metadata.
+	return stripCopyMetadata(line).replace(/\x1b\[[0-9;]*m/g, "");
 }
 
 describe("Markdown component", () => {
@@ -877,8 +879,7 @@ describe("Markdown component", () => {
 			);
 
 			// Width 40 with paddingX=2 means contentWidth=36
-			const lines = markdown.render(40);
-			const plainLines = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, "").trimEnd());
+			const plainLines = markdown.render(40).map((line) => stripAnsi(line).trimEnd());
 
 			// All lines should respect width
 			for (const line of plainLines) {
@@ -1891,7 +1892,7 @@ bar`,
 				bgColor: (text) => `\x1b[44m${text}\x1b[49m`,
 			});
 
-			assert.deepStrictEqual(markdown.render(11), [
+			assert.deepStrictEqual(markdown.render(11).map(stripCopyMetadata), [
 				"\x1b[44m aaaa \x1b[1mbold\x1b[22m \x1b[49m",
 				"\x1b[44m next \x1b[9mstrk\x1b[29m \x1b[49m",
 				"\x1b[44m more      \x1b[49m",

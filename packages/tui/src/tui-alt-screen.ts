@@ -61,9 +61,11 @@ import {
 	getOsc8LinkAtColumn,
 	getWordSegmenter,
 	sliceByColumn,
+	sliceSelectionText,
 	stripTerminalSequences,
 	truncateToWidth,
 	visibleWidth,
+	WRAP_CONTINUATION_MARKER,
 } from "./utils.ts";
 import { WheelScrollAccelerator, type WheelScrollLines } from "./wheel-scroll.ts";
 
@@ -1544,17 +1546,21 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			if (!box?.scrollContentLines) return undefined;
 			sourceLines = box.scrollContentLines;
 		}
-		const lines: string[] = [];
+		let text = "";
 		for (let row = selection.start.row; row <= selection.end.row; row++) {
 			const line = sourceLines[row] ?? "";
 			const columns = this.getSelectionColumns(line, row, selection);
-			lines.push(
-				stripTerminalSequences(
-					sliceByColumn(line, columns.start, Math.max(0, columns.end - columns.start), true),
-				).trimEnd(),
-			);
+			const firstRow = row === selection.start.row;
+			const wrap = firstRow ? null : WRAP_CONTINUATION_MARKER.exec(line);
+			// The continuation starts after any display padding or repeated list/quote prefix.
+			const start = wrap ? Math.max(columns.start, visibleWidth(line.slice(0, wrap.index))) : columns.start;
+			const fragment = sliceSelectionText(line, start, columns.end).trimEnd();
+			if (wrap) {
+				if (fragment) text += (text ? wrap[1] : "") + fragment;
+			} else {
+				text += firstRow ? fragment : `\n${fragment}`;
+			}
 		}
-		const text = lines.join("\n");
 		return text.length === 0 ? undefined : text;
 	}
 

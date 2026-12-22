@@ -3,6 +3,7 @@ import {
 	Container,
 	colorToOkhsl,
 	colorToRgb,
+	excludeFromSelectionCopy,
 	getActiveBackgroundAnsi,
 	getBackgroundAtColumn,
 	rgbColor,
@@ -142,7 +143,7 @@ export class TimestampComponent extends Container {
 			" ".repeat(Math.max(0, width - this.padding - 5 - visibleWidth(first))) +
 			// Clear text attributes only: a reset-all would also discard the inherited background.
 			"\x1b[22;23;24;25;27;28;29m" +
-			theme.style(this.time!, { fg: foreground }) +
+			excludeFromSelectionCopy(theme.style(this.time!, { fg: foreground })) +
 			" ".repeat(this.padding) +
 			// Keep host backgrounds active through outer padding; self-rendered rows retain their original final state.
 			(inheritedBackground && !this.backgroundColor ? getActiveBackgroundAnsi(first) || "\x1b[49m" : "");

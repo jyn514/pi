@@ -28,6 +28,7 @@
 - Fixed every `Box` building a background sample string on every frame: on a long transcript with thousands of tool rows this was about 12% of all allocation while a message streamed ([#13061](https://github.com/earendil-works/pi/pull/13061))
 - Fixed nested containers copying all their lines at every level: a plain `Container` inside another is joined once, by the outermost one. In fullscreen, a streaming frame of a long transcript copies the transcript once instead of twice ([#13064](https://github.com/earendil-works/pi/pull/13064))
 - Fixed `visibleWidth` forgetting the widths of non-ASCII lines before a frame of a long transcript came round to them again: its cache holds 4,096 lines instead of 512 ([#7196](https://github.com/earendil-works/pi/issues/7196), [#13078](https://github.com/earendil-works/pi/pull/13078))
+- Fixed fullscreen drag-copy inserting newlines at visual wraps in Markdown and plain text. Copying preserves actual line breaks and indentation but omits Markdown's display margin.
 
 ## [1.10.0] - 2026-12-11
 

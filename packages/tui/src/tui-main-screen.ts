@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { deleteKittyImage, getMaxKittyImageRows, isImageLine } from "./terminal-image.ts";
 import { SEGMENT_RESET, type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
-import { visibleWidth } from "./utils.ts";
+import { stripCopyMetadata, visibleWidth } from "./utils.ts";
 
 /** OSC 133 prompt markers at the start of a rendered line. Fullscreen uses them for prompt navigation. */
 const OSC133_ZONE_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
@@ -260,7 +260,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	private prepareLine(line: string, row: number, kittyRows: Set<number>): string {
 		if (!isImageLine(line)) return this.prepareTextLine(line);
 		if (line.includes(KITTY_SEQUENCE_PREFIX)) kittyRows.add(row);
-		return line;
+		return stripCopyMetadata(line);
 	}
 
 	/** The hardware cursor setting changes how fake cursors resolve, so no row's last result stays valid. */

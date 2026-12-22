@@ -1,9 +1,10 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type { TuiMouseEvent } from "@earendil-works/pi-tui";
+import { ScrollView, TuiAltScreen, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";
 import { UserMessageComponent } from "../src/modes/interactive/components/user-message.ts";
-import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+import { getMarkdownTheme, initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 import * as syntaxHighlight from "../src/utils/syntax-highlight.ts";
 
@@ -299,6 +300,56 @@ describe("AssistantMessageComponent", () => {
 		const updatedLines = component.render(80).map((line) => stripAnsi(line));
 		expect(updatedLines.some((line) => line.startsWith("hello"))).toBe(true);
 		expect(updatedLines.some((line) => line.startsWith("reasoning"))).toBe(true);
+	});
+
+	test("copies assistant text without its display margin but keeps code and list indentation", async () => {
+		initTheme("dark");
+		const message = createAssistantMessage([
+			{ type: "text", text: "Intro\n\n- outer\n  - inner\n\n```\nfirst\n  nested\n```" },
+		]);
+		const component = new AssistantMessageComponent(
+			message,
+			false,
+			{
+				...getMarkdownTheme(),
+				codeBlockIndent: "  ",
+			},
+			"Thinking...",
+			1,
+			[],
+			0,
+		);
+		const terminal = new VirtualTerminal(50, 16);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, undefined, undefined, {
+			copySelection: async (text) => {
+				copied.push(text);
+				return true;
+			},
+		});
+		tui.setLayoutRoot(new ScrollView(component, { primary: true }));
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			const rows = terminal.getViewport().map((row) => row.replace(/\s+\d{2}:\d{2}\s*$/, "").trimEnd());
+			expect(rows.slice(0, 8)).toEqual([
+				" Intro",
+				"",
+				" - outer",
+				"     - inner",
+				"",
+				" ```",
+				"   first",
+				"     nested",
+			]);
+			terminal.sendInput("\x1b[<0;1;1M");
+			terminal.sendInput("\x1b[<32;11;8M");
+			terminal.sendInput("\x1b[<0;11;8m");
+			await terminal.waitForRender();
+			expect(copied).toEqual(["Intro\n\n- outer\n    - inner\n\n```\n  first\n    nested"]);
+		} finally {
+			tui.stop();
+		}
 	});
 
 	test("chains Markdown transformers in registration order", () => {

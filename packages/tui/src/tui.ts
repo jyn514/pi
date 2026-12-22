@@ -20,7 +20,14 @@ import {
 	setCellDimensions,
 	stripImageSequences,
 } from "./terminal-image.ts";
-import { extractSegments, normalizeTerminalOutput, sliceByColumn, sliceWithWidth, visibleWidth } from "./utils.ts";
+import {
+	extractSegments,
+	normalizeTerminalOutput,
+	sliceByColumn,
+	sliceWithWidth,
+	stripCopyMetadata,
+	visibleWidth,
+} from "./utils.ts";
 
 /**
  * Component interface - all components must implement this
@@ -1745,18 +1752,18 @@ export abstract class TuiBase extends Container implements TUI {
 	protected applyLineResets(lines: string[]): string[] {
 		for (let i = 0; i < lines.length; i++) {
 			const line = lines[i]!;
-			if (!isImageLine(line)) lines[i] = this.prepareTextLine(line) + SEGMENT_RESET;
+			lines[i] = isImageLine(line) ? stripCopyMetadata(line) : this.prepareTextLine(line) + SEGMENT_RESET;
 		}
 		return lines;
 	}
 
 	/**
-	 * Make a text line ready for the terminal, except for the SEGMENT_RESET that ends it: drop cursor
+	 * Make a text line ready for the terminal, except for the SEGMENT_RESET that ends it: drop render
 	 * markers and normalize it. Returns the same string when there is nothing to change.
 	 */
 	protected prepareTextLine(line: string): string {
-		// Cursor markers are internal render metadata and must never reach terminal output.
-		return normalizeTerminalOutput(line.includes(CURSOR_MARKER) ? line.replaceAll(CURSOR_MARKER, "") : line);
+		const withoutCursor = line.includes(CURSOR_MARKER) ? line.replaceAll(CURSOR_MARKER, "") : line;
+		return normalizeTerminalOutput(stripCopyMetadata(withoutCursor));
 	}
 
 	private compositeLineAt(
